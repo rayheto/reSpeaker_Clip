@@ -29,6 +29,72 @@ share, the RTC live-stream frames and the on-device file layout — is in
 [BLE File Transfer](ble-file-transfer.md); the commands that start a
 transfer are in the [AT Command Reference](at-commands.md).
 
+> **Hardened branch notice.** This branch
+> (`feat/wifi-sta-router-mode-secure`) is based on the official **v1.0.0**
+> release (`8d85ac5`) and is a **Hardened & Authenticated Router Mode**
+> edition of the official Wi-Fi STA (router) mode. The **UDP frame format and
+> commands are the official ones**; the **security model is ours**:
+> `AT+AUTH=<16hex>` binds the UDP peer `(IP, port)` in STA mode, session and
+> sync tokens are separate, a minimal UDP command allowlist applies (see
+> [STA authentication](#sta-authentication-hardened-branch) and the
+> [transport policy](at-commands.md#transport-policy-hardened-branch)), AP mode
+> needs no `AT+AUTH` but keeps the allowlist, and credentials/tokens are
+> redacted from logs/errors. Full model, compatibility boundaries and S5
+> on-device checklist:
+> [Wi-Fi — Hardened branch](../guide/wifi.md#hardened-branch-security-model-and-boundaries).
+
+## STA authentication (hardened branch)
+
+In STA (router) mode the firmware requires the client to authenticate its
+exact UDP source `(IP, port)` before accepting anything else:
+
+1. Join the router over BLE/USB: `AT+WSTA=<ssid>,<psk>` (or `AT+WSTA=on`).
+   The reply carries `auth_required:true` and the 16-hex session `token`.
+2. On the same UDP socket that will send commands/files, send as the **first
+   datagram**:
+   ```
+   AT+AUTH=<16hex>
+   ```
+   (optional trailing CR/LF; UDP-only). The token may be the STA session token
+   or the persistent sync token issued once by `AT+UDP=<ip>,<port>`; the sync
+   token is accepted only when the datagram's source IP equals the configured
+   server IP.
+3. The device validates the token in constant time, binds `(IP, port)` and
+   answers `{"ok":true,"data":{"auth":"bound"}}`. Every datagram received
+   before a valid `AT+AUTH` in STA mode — including heartbeats and AT
+   commands — is silently dropped. A wrong/malformed/expired token or a
+   conflicting source is dropped with no reply.
+4. From then on only datagrams from that exact `(IP, port)` are accepted.
+   A valid `AT+AUTH` repeated from the already-bound peer is accepted
+   (idempotent retry). If the token is rotated (`AT+WSTA=on` on an idle
+   session, a new `AT+UDP` configuration, reconnect) or the binding is
+   revoked (`AT+WSTA=off`, `AT+WIFI=off`, link loss), a fresh `AT+AUTH` is
+   required.
+
+In **AP mode** no `AT+AUTH` is required (official v1.0.0 compatibility for
+phones on the ClipAP): the first datagram from the phone works as before.
+The command allowlist below still applies.
+
+**Command allowlist over UDP:** `AT+AUTH`, `AT+LIST`, `AT+MARKS`,
+`AT+DOWNLOAD`, `AT+CANCEL`, `AT+GSTAT`, `AT+BATT`, `AT+STORAGE`, `AT+DEVICE`,
+`AT+VERSION`, `AT+STOP`, `AT+PAUSE`, `AT+RESUME`, `AT+WIFI=off|0`,
+`AT+WSTA=off|0`, `AT+START=rtc`. Everything else answers
+`{"ok":false,"msg":"Not allowed over UDP"}`. In particular `AT+WSTA=<ssid>,<psk>`,
+`AT+WSTA=on|clear|scan|diag|ps`, `AT+WSTA?`, `AT+WSCAN`, `AT+UDP`, `AT+UDP?`,
+`AT+WIFI=on|?`, `AT+FORMAT`, `AT+DELETE`, `AT+PURGE`, `AT+GC`, `AT+PAIR`,
+`AT+FACTORY`, `AT+LOG`, `AT+USB`, `AT+DFU`, `AT+REBOOT`, `AT+SN` are
+BLE/USB-only; a LAN client cannot delete recordings, reconfigure the network
+or read tokens.
+`AT+LIST`/`AT+DOWNLOAD` replies and file frames are only ever sent to the
+bound peer for the accepted command's source `(IP, port)`.
+
+The Python SDK's `UdpTransport(host, port, token=...)` sends this handshake
+in `connect()` (1.5 s attempt timeout, about 5 s total, safe bound-same-source
+retry to ride out the 600 ms STA power-save window) and raises
+`UdpAuthError` without echoing the token if it fails;
+`ClipClient.connect_router_udp(router)` builds it from a `RouterConnection`.
+The legacy Python library/tools over AP mode need no token.
+
 <figure>
   <img src="../assets/diagrams/udp-transfer-sequence.svg" alt="Sequence over UDP: plain-text AT+DOWNLOAD, AT_RESP, per file FILE_START, DATA with per-frame CRC32, FILE_END, FILE_ACK OK or with a bitmap of missing frames, TRANSFER_DONE">
   <figcaption>A download over Wi-Fi, with the repair path for lost frames.</figcaption>
@@ -203,16 +269,20 @@ Field: type  len (2)   json
  "sessions":3,"bat":96}
 ```
 
-Emitted when Wi-Fi comes up (three copies, about 50/350/650 ms) and once (`status`
-`"off"`) before it goes down. Existing clients ignore the type: it is neither
-an AT response (0x20) nor file data, so a client with a command in flight is
-never confused. The announcement does not change where the device sends its
-replies: a command that reaches it between two copies is answered to the
-socket that sent it. On receipt the server pulls the device at `ip:port` with
-the normal protocol (`clip.sync-server` / `LanSyncServer` in the Python SDK,
-or the legacy `tools/udp_sync_server.py`); several devices are told
-apart by `dev` and addressed from the datagram's source address (DHCP
-addresses and the nRF70 station MAC are not stable identifiers).
+Emitted when Wi-Fi comes up (three copies at about 50/350/650 ms,
+`ANNOUNCE_GAP_MS=300`) and once (`status` `"off"`) before it goes down. The
+announcement contains **no token**; in STA mode the server must then send
+`AT+AUTH=<sync_token>` (or the session token) from the same socket/IP before
+pulling. Existing clients ignore the type: it is neither an AT response
+(0x20) nor file data, so a client with a command in flight is never confused.
+The announcement does not change where the device sends its replies: a
+command that reaches it between two copies is answered to the socket that
+sent it. On receipt the server pulls the device at `ip:port` with the normal
+protocol (`clip.sync-server` / `LanSyncServer` in the Python SDK, or the
+legacy `tools/udp_sync_server.py`); several devices are told apart by `dev`
+and addressed from the datagram's source address (a DHCP address is not a
+persistent identifier; the nRF70 station MAC is derived deterministically from
+the FICR chip ID, `02:43:<id tail>`, so it survives firmware updates).
 
 ### STREAM_START (0x13), STREAM_DATA (0x14), STREAM_END (0x15) — Server→Client
 
@@ -315,7 +385,8 @@ Client                              Server
   while a recording runs or is paused, and `AT+START` is refused while the Wi-Fi
   is up, so a UDP download never runs beside a recording. What does run beside
   Wi-Fi is the live stream (`AT+START=rtc`, non-enhanced mode,
-  [Section 4.8](ble-file-transfer.md#48-rtc-live-streaming)). Recording while a
+  [Section 4.8](ble-file-transfer.md#48-rtc-live-streaming)) — the only UDP
+  `AT+START` form allowed on the hardened branch. Recording while a
   download runs is a Bluetooth combination
   (`applications/clip/tests/tools/record.py`).
 
@@ -356,7 +427,8 @@ Both server (Zephyr) and client (Python) must use the **same algorithm**:
 | Repair | Resume from a file (`AT+DOWNLOAD=<session>:<file>`) | `FILE_ACK` with a missing-sequence bitmap |
 | Keepalive | None | Client HEARTBEAT (`0x30`), 30 s inactivity timeout |
 | Throughput | ~8–28 KB/s (MTU 23–517) | ~500 KB/s |
-| Port / address | GATT service `6E400001-…` | UDP `8089`, device at `192.168.4.1` (AP) or the router-leased IP (STA) |
+| Port / address | GATT service `6E400001-…` | UDP `8089`, device at `192.168.4.1` (AP) or the router-leased IP (STA); STA requires `AT+AUTH=<16hex>` first |
+| Hardened-branch access | BLE encrypted + single bond | AP: per-device AP password + UDP allowlist; STA: `AT+AUTH` token bound to `(IP, port)` + the same allowlist |
 
 ---
 

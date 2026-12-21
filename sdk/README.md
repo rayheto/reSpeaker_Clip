@@ -18,6 +18,19 @@ The SDK provides:
 - live RTC audio streaming (`AT+START=rtc`), with sequence-gap accounting; and
 - an intentionally small CLI for common inspection and download tasks.
 
+> **Hardened router mode (branch `feat/wifi-sta-router-mode-secure`).** The
+> SDK targets this branch based on official `v1.0.0` (`8d85ac5`), a
+> **Hardened & Authenticated Router Mode** edition of the official Wi-Fi STA
+> mode. Official method names/signatures are unchanged; the security model is
+> added: `UdpTransport(..., token=...)` and
+> `ClipClient.connect_router_udp(router)` send `AT+AUTH=<16hex>` before any
+> other STA UDP command, `RouterConnection`/`SyncServer` carry `token` and
+> `auth_required`/`has_token` (redacted from reprs/errors/CLI output),
+> `LanSyncServer(token=..., device_tokens=...)` injects the sync token, and
+> `--delete` over LAN UDP is refused (`AT+DELETE` is BLE/USB-only). See
+> [docs/wifi.md](docs/wifi.md#router-mode) and
+> [../docs/guide/wifi.md](../docs/guide/wifi.md#hardened-branch-security-model-and-boundaries).
+
 ## Install for development
 
 ```sh
@@ -40,7 +53,7 @@ clip.sync --transport udp --all --output recordings
 clip.record --transport ble --mode enhanced --duration 60
 clip.stream --transport ble --address AA:BB:CC:DD:EE:FF
 clip.stream --transport udp --host 192.168.199.242 --duration 30
-clip.sync-server --output recordings --delete --close-wifi
+clip.sync-server --output recordings --token <16hex> --close-wifi
 clip.wifi --address AA:BB:CC:DD:EE:FF
 clip.web --transport udp
 clip.dfu build/clip/zephyr/zephyr.signed.bin   # flash over the charging base USB cable

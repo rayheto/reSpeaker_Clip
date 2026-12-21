@@ -9,7 +9,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .exceptions import CommandError, ProtocolError
+from .exceptions import (
+    CommandError,
+    ConnectionError,
+    ProtocolError,
+    UdpAuthError,
+)
+from .policy import redact_at_command
 from .models import (
     Battery,
     Bookmark,
@@ -30,6 +36,7 @@ from .models import (
 from .stream import StreamReceiver, stream_session as _stream_session
 from .transfer import ProgressCallback, download_session as _download_session
 from .transports.base import BaseTransport
+from .transports.udp import UdpTransport
 from .validation import (
     chunk_name,
     ipv4_address,
@@ -108,7 +115,13 @@ class ClipClient:
             raise ProtocolError("transport returned a non-object command response")
         if response.get("ok") is not True:
             message = response.get("msg", "device rejected command")
-            raise CommandError(str(message), command=command, response=response)
+            # Never echo credentials/tokens through an exception's command
+            # attribute (matching the firmware's at_log redaction set).
+            raise CommandError(
+                str(message),
+                command=redact_at_command(command),
+                response=response,
+            )
         return response
 
     # Device status ---------------------------------------------------------
@@ -247,6 +260,13 @@ class ClipClient:
         raise ProtocolError("AT+PAIR? returned an unknown status")
 
     async def reset_pairing(self, *, confirm: bool = False) -> None:
+        """Request a pairing reset (``AT+PAIR=reset``).
+
+        The reply reports acceptance only: ``{"rebooting":true,
+        "sd_erase":"pending"}``. Bonds, STA/UDP credentials and the SD card
+        are cleared in the background and the device reboots; this call does
+        not mean the erase has completed.
+        """
         if not confirm:
             raise ValueError("reset_pairing erases all recordings; pass confirm=True")
         await self.request("AT+PAIR=reset")
@@ -446,16 +466,22 @@ class ClipClient:
     # Phone-less sync: a server on the LAN pulls ..............................
 
     async def sync_server(self) -> SyncServer:
-        """The server the device announces itself to (AT+UDP?)."""
+        """The server the device announces itself to (AT+UDP?).
+
+        On the hardened branch the query never returns the token: the reply
+        carries ``has_token`` instead.
+        """
         return SyncServer.from_response(await self.request("AT+UDP?"))
 
     async def set_sync_server(self, host: str, port: int = 8089) -> SyncServer:
         """Name the LAN server the device announces itself to (AT+UDP=<ip>,<port>).
 
-        Whenever its Wi-Fi comes up -- its own access point or the router --
-        the device sends one announcement there; the server then pulls the
-        recordings over UDP with a ``UdpTransport`` pointed the other way.
-        Nothing is uploaded unless the server asks.
+        The hardened firmware issues a persistent 16-hex ``sync_token`` for
+        this server and returns it **once** in this reply (``SyncServer.token``,
+        ``has_token=True``). Configure ``LanSyncServer(token=...)`` or
+        ``UdpTransport(token=...)`` with it on the server side: in STA mode
+        the device requires ``AT+AUTH=<sync_token>`` from the configured
+        server's IP. ``AT+UDP?`` only reports ``has_token``.
         """
         return SyncServer.from_response(
             await self.request(f"AT+UDP={ipv4_address(host)},{port_number(port)}"))
@@ -472,7 +498,13 @@ class ClipClient:
         return SyncServer.from_response(await self.request(f"AT+UDP=auto,{int(enabled)}"))
 
     async def clear_sync_server(self) -> SyncServer:
-        """Forget the server, and switch unattended sync off (AT+UDP=off)."""
+        """Forget the server, and switch unattended sync off (AT+UDP=off).
+
+        The device records an empty target (``host=""``, ``port=0``,
+        ``auto=false``, no token); the old persisted record is replaced by a
+        tombstone before the blank record is written (see the protocol docs
+        for the power-cut residual).
+        """
         return SyncServer.from_response(await self.request("AT+UDP=off"))
 
     # Router mode: the Clip joins a network .................................
@@ -499,17 +531,32 @@ class ClipClient:
         return tuple(networks)
 
     async def router(self) -> RouterConnection:
-        """The router session (AT+WSTA?): running or not, and the LAN address."""
+        """The router session (AT+WSTA?): running or not, and the LAN address.
+
+        The query never returns the PSK or session token. On the hardened
+        branch it also omits ``auth_required``; a running STA session still
+        requires a token, so :class:`RouterConnection` infers
+        ``auth_required=True`` (``token`` stays ``None`` — fetch a fresh
+        token with :meth:`join_router` or :meth:`rejoin_router` over
+        BLE/USB).
+        """
         return RouterConnection.from_response(await self.request("AT+WSTA?"))
 
     async def join_router(self, ssid: str, password: str | None = None) -> RouterConnection:
         """Join a router and wait for the address it leases (AT+WSTA=<ssid>,<psk>).
 
-        An open network takes ``None`` or ``""``. The network is saved on the
-        device: :meth:`rejoin_router` connects to it again later. Only open
-        and WPA2-personal networks can be joined
+        An open network takes ``None`` or ``""``. A passphrase is 8..63
+        printable ASCII characters; 64-hex raw PSKs are refused by the
+        firmware and rejected locally before sending. The network is saved on
+        the device: :meth:`rejoin_router` connects to it again later. Only
+        open and WPA2-personal networks can be joined
         (:attr:`WifiNetwork.joinable`). A recording must not be running, and
         the Wi-Fi must be off.
+
+        The reply on the hardened branch also carries ``auth_required=true``
+        and the 16-hex STA session ``token`` (excluded from ``repr``). The
+        firmware waits up to 58 s (two 20 s association attempts plus 15 s
+        DHCP); this call allows 60 s.
         """
         name = wifi_ssid(ssid)
         secret = wifi_password("" if password is None else password)
@@ -517,12 +564,61 @@ class ClipClient:
             await self.request(f"AT+WSTA={name},{secret}", timeout=60.0))
 
     async def rejoin_router(self) -> RouterConnection:
-        """Join the saved network again (AT+WSTA=on)."""
+        """Join the saved network again (AT+WSTA=on).
+
+        When a STA session is already operational and a UDP peer is bound
+        with no active file transfer or RTC stream, the firmware rotates the
+        session token, revokes the old binding and returns the new token;
+        otherwise (no peer bound, or a transfer/RTC stream is active) it
+        returns the current token without dropping the link.
+        """
         return RouterConnection.from_response(await self.request("AT+WSTA=on", timeout=60.0))
 
     async def leave_router(self) -> None:
-        """Leave the network (AT+WSTA=off); the saved network stays."""
+        """Leave the network (AT+WSTA=off); the saved network stays.
+
+        The STA session token is cleared. Over an authenticated UDP session
+        the reply is sent before the teardown (about 300 ms later), so it
+        confirms acceptance, not that Wi-Fi is already down.
+        """
         await self.request("AT+WSTA=off")
+
+    @classmethod
+    async def connect_router_udp(
+        cls,
+        router: RouterConnection,
+        *,
+        command_timeout: float = 10.0,
+    ) -> "ClipClient":
+        """Connect a UDP client to the Clip from a :class:`RouterConnection`.
+
+        Carries ``ip``/``port`` and the session ``token`` from ``join_router``
+        or ``rejoin_router``; :meth:`UdpTransport.connect` sends the
+        ``AT+AUTH=<token>`` handshake in STA mode. An AP result (no token,
+        ``auth_required=False``) needs no ``AT+AUTH``.
+        """
+        if not isinstance(router, RouterConnection):
+            raise TypeError("router must be a RouterConnection")
+        if not router.host or not router.port:
+            raise ConnectionError(
+                "router connection has no IP address or port; join or rejoin the router first"
+            )
+        if router.auth_required and not router.token:
+            raise UdpAuthError(
+                "router connection requires a session token; call join_router() "
+                "or rejoin_router() over BLE/USB and keep the returned token"
+            )
+        transport = UdpTransport(host=router.host, port=router.port, token=router.token)
+        client = cls(transport, command_timeout=command_timeout)
+        try:
+            await client.connect()
+        except BaseException:
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+            raise
+        return client
 
     async def usb_enabled(self) -> bool:
         return _required_str(_data(await self.request("AT+USB?")), "status") == "on"
@@ -543,6 +639,13 @@ class ClipClient:
         await self.request("AT+POWEROFF")
 
     async def factory_reset(self, *, confirm: bool = False) -> None:
+        """Request a factory reset (``AT+FACTORY=confirm``).
+
+        The hardened firmware replies with acceptance only —
+        ``{"rebooting":true,"pending":true,"sd_erased":"pending"}`` — and
+        clears credentials, settings, SD card and bonds in the background
+        before rebooting. This call does not claim the reset has completed.
+        """
         if not confirm:
             raise ValueError("factory_reset erases settings, pairing, and recordings; pass confirm=True")
         await self.request("AT+FACTORY=confirm", timeout=60.0)

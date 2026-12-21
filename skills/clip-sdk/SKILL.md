@@ -35,6 +35,20 @@ tool collection retained for hardware and historical use.
 6. Keep the local web service loopback-only by default. Browser code requests a
    host Wi-Fi handoff; only Python may invoke `nmcli`, `networksetup`, or
    `netsh`.
+7. Hardened router mode (`feat/wifi-sta-router-mode-secure`, based on official
+   v1.0.0 `8d85ac5`): keep the official method names/signatures
+   (`join_router`, `rejoin_router`, `leave_router`, `router`,
+   `scan_networks`, `set_sync_server`, `set_unattended_sync`,
+   `clear_sync_server`, `LanSyncServer`). `RouterConnection` carries
+   `token`/`auth_required`, `SyncServer` carries `token`/`has_token`.
+   `UdpTransport(..., token=...)` sends `AT+AUTH=<16hex>` in `connect()`
+   (1.5 s retry / ~5 s total, bound-same-source retry); AP mode (`token=None`)
+   needs no AUTH. `ClipClient.connect_router_udp(router)` is the convenience
+   connect. `LanSyncServer(token=..., device_tokens=...)` injects the sync
+   token; `delete_after` defaults to `False` and is refused for the default
+   UDP transport (`AT+DELETE` is BLE/USB-only). 64-hex PSKs are rejected
+   locally; never print/log/repr tokens, PSKs or passwords; a pending
+   `AT+PAIR=reset`/`AT+FACTORY=confirm` reply is not completion.
 
 ## Required checks
 
@@ -55,7 +69,8 @@ them successful without a real Clip and a supported 5 GHz host adapter.
 python -m pip install -e '.[dev,ble]'
 python -m pip install -e '.[web,ble]'
 clip.terminal --transport ble
-clip.sync --transport udp --all
+clip.sync --transport udp --host 192.168.1.23 --token <16hex> --all
+clip.sync-server --output recordings --token <16hex> --close-wifi
 clip.web --transport ble
 clip.wifi --address AA:BB:CC:DD:EE:FF
 ```

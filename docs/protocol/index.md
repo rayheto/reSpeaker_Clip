@@ -11,6 +11,21 @@ and desktops), **Wi-Fi UDP** (fast file transfer, in AP or router mode) and the
 **USB CDC serial port** — and every answer is JSON: `{"ok":true,"data":{...}}`
 or `{"ok":false,"msg":"..."}`.
 
+> **Hardened branch notice.** This branch
+> (`feat/wifi-sta-router-mode-secure`) is based on the official **v1.0.0**
+> release (`8d85ac5`) and is a **Hardened & Authenticated Router Mode**
+> edition of the official Wi-Fi STA (router) mode. The **command protocol is
+> official v1.0.0** (`AT+WSTA`, `AT+WSCAN`, `AT+UDP`, `AT+WIFI`, and the
+> official SDK method names/signatures); the **security model is ours**:
+> `AT+AUTH=<16hex>` binds the UDP peer `(IP, port)`, session and sync tokens
+> are separate, a minimal UDP command allowlist restricts configuration,
+> management and destructive commands to BLE/USB (see the
+> [transport policy](at-commands.md#transport-policy-hardened-branch)), AP
+> mode needs no `AT+AUTH` but keeps the allowlist, logs/errors redact
+> credentials, and resets/new bonds erase STA/UDP credentials. Full model,
+> compatibility boundaries and S5 on-device checklist:
+> [Wi-Fi — Hardened branch](../guide/wifi.md#hardened-branch-security-model-and-boundaries).
+
 The specification is organised as follows:
 
 | Page | Contents |
@@ -53,7 +68,10 @@ The reSpeaker Clip uses a JSON-based AT command protocol for communication betwe
 > same AT server, and every answer goes back on the transport the command
 > arrived on. File transfer uses the BLE File Data characteristic or the UDP
 > binary frames; a transfer needs a *connected* transport, picked in the order
-> **UDP > BLE**.
+> **UDP > BLE**. On the hardened branch BLE/USB accept every command except
+> `AT+AUTH` (UDP-only); LAN UDP is restricted to the documented allowlist and
+> requires `AT+AUTH=<16hex>` in STA mode — see the
+> [transport policy](at-commands.md#transport-policy-hardened-branch).
 
 **Service UUID**: `6E400001-B5A3-F393-E0A9-E50E24DCCA9E`
 
@@ -119,8 +137,11 @@ commands also return an informational message on success via `"msg"` (e.g.
 
 ### 1.6 Reference Implementations
 
-A complete Python SDK and host tools live in `applications/clip/tests/` (see
-its `README.md` and `EXAMPLES.md` for usage and installation):
+The typed Python SDK (`sdk/`, `respeaker-clip-sdk`) is the current client and
+includes the `AT+AUTH` handshake (`UdpTransport(token=...)`,
+`ClipClient.connect_router_udp()`). The legacy Python library and host tools
+live in `applications/clip/tests/` (see its `README.md` and `EXAMPLES.md` for
+usage and installation):
 - `applications/clip/tests/tools/ble_terminal.py` — interactive AT terminal over BLE
 - `applications/clip/tests/tools/udp_terminal.py` — same over the Wi-Fi UDP transport
 - `applications/clip/tests/tools/udp_sync.py` — bulk file sync over Wi-Fi UDP
@@ -232,6 +253,8 @@ first, so the last four bytes are DEVICEID[0].
 - The device is the security initiator: immediately after connect, its
   `connected()` callback schedules a security request that calls
   `bt_conn_set_security(conn, BT_SECURITY_L2)` (encryption, unauthenticated).
+- Bonding is mandatory (`CONFIG_BT_BONDING_REQUIRED=y`); an encrypted-only
+  pairing is rejected (`AUTH_FAIL`).
 - The device has no display/keyboard for pairing and registers only an
   auto-confirm `pairing_confirm` callback (no passkey display / numeric
   comparison callbacks), so the association method is **Just Works** over LE

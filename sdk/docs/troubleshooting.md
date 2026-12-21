@@ -1,5 +1,23 @@
 # Troubleshooting
 
+> **Router mode (`feat/wifi-sta-router-mode-secure`)**
+> - `UdpAuthError: UDP authentication failed: no response to AT+AUTH ...` —
+>   the STA peer did not authenticate. Pass the session token returned by
+>   `join_router()`/`rejoin_router()` to `UdpTransport(token=...)` (or use
+>   `ClipClient.connect_router_udp(router)`), or the persistent sync token
+>   returned once by `set_sync_server()` to `LanSyncServer(token=...)`. A
+>   token is invalidated by `AT+WSTA=off`, `AT+WIFI=off`, link loss, token
+>   rotation or a sync-server change. AP mode needs no token (`token=None`).
+> - `CommandError: Not allowed over UDP` — the hardened firmware accepts only
+>   the UDP allowlist (`LIST`, `MARKS`, `DOWNLOAD`, `CANCEL`, `GSTAT`, `BATT`,
+>   `STORAGE`, `DEVICE`, `VERSION`, `STOP`, `PAUSE`, `RESUME`,
+>   `WIFI=off`, `WSTA=off`, `START=rtc`, `AUTH`). Deletion/format/configuration
+>   must use BLE or USB.
+> - `ValueError: 64-hex PSK is not supported ...` — use an 8–63 character
+>   printable ASCII passphrase (or empty for an open network).
+> - `ValueError: delete_after is not supported over the UDP transport ...` —
+>   `AT+DELETE` is BLE/USB-only; clean up with a BLE client/CLI.
+
 ## Command timed out, now every command fails
 
 The Clip protocol has no request ID, so the SDK allows one command in

@@ -7,9 +7,48 @@ description: "Every AT command of the reSpeaker Clip firmware with its arguments
 Every registered command of the Clip firmware, in the grammar of
 [the protocol overview](index.md): `AT+XXX` (execute), `AT+XXX=<args>` (set),
 `AT+XXX?` (read). Responses are JSON — success is `{"ok":true,"data":{...}}`,
-failure is `{"ok":false,"msg":"..."}` — and identical over BLE, UDP and USB.
-File data itself is not part of this page: see [BLE File Transfer](ble-file-transfer.md)
-and [UDP File Transfer](udp.md).
+failure is `{"ok":false,"msg":"..."}`. File data itself is not part of this
+page: see [BLE File Transfer](ble-file-transfer.md) and
+[UDP File Transfer](udp.md).
+
+> **Branch notice — Hardened & Authenticated Router Mode.** This branch
+> (`feat/wifi-sta-router-mode-secure`) is based on the official **v1.0.0**
+> release (`8d85ac5`) and is a **security-hardened edition of the official
+> Router Mode (Wi-Fi STA)**. The **command protocol is official v1.0.0**
+> (`AT+WSTA`, `AT+WSCAN`, `AT+UDP`, `AT+WIFI`, and the official SDK method
+> names/signatures); the **security model is ours**: `AT+AUTH=<16hex>` binds
+> the UDP peer `(IP, port)`, session and sync tokens are separate, a minimal
+> UDP allowlist keeps configuration/management/destructive commands on
+> BLE/USB only, AP mode needs no `AT+AUTH` but keeps the allowlist, logs and
+> errors redact credentials/tokens, `AT+PAIR=reset`, `AT+FACTORY=confirm` and
+> a new BLE bond erase STA/UDP credentials, and `AT+WSTA=clear` clears the
+> saved router without touching the SD card. See
+> [Wi-Fi — Hardened branch](../guide/wifi.md#hardened-branch-security-model-and-boundaries)
+> for the full model, compatibility boundaries and the S5 on-device checklist.
+
+## Transport policy (hardened branch)
+
+Commands are no longer interchangeable across all three transports:
+
+- **BLE and USB CDC** accept every registered command except `AT+AUTH`
+  (UDP-only; over BLE/USB it answers `{"ok":false,"msg":"Not allowed"}`).
+- **LAN UDP** (router mode requires `AT+AUTH=<16hex>` first; AP mode needs
+  no `AT+AUTH` but keeps the same allowlist) accepts only: `AT+AUTH=<16hex>`
+  (SET only; the handler is UDP-only),
+  `AT+LIST`, `AT+MARKS`, `AT+DOWNLOAD`, `AT+CANCEL`, `AT+GSTAT`, `AT+BATT`,
+  `AT+STORAGE`, `AT+DEVICE`, `AT+VERSION`, `AT+STOP`, `AT+PAUSE`,
+  `AT+RESUME`, `AT+WIFI=off|0`, `AT+WSTA=off|0`, `AT+START=rtc`.
+- Any other command sent over UDP answers
+  `{"ok":false,"msg":"Not allowed over UDP"}`. That includes `AT+WSTA=<ssid>,<psk>`,
+  `AT+WSTA=on|clear|scan|diag|ps`, `AT+WSTA?`, `AT+WSCAN`, `AT+UDP`,
+  `AT+UDP?`, `AT+WIFI=on|?`, `AT+FORMAT`, `AT+DELETE`, `AT+PURGE`, `AT+GC`,
+  `AT+PAIR`, `AT+FACTORY`, `AT+LOG`, `AT+USB`, `AT+DFU`, `AT+REBOOT`,
+  `AT+SN`, `AT+NAME`, `AT+MODE`, `AT+TIME`, `AT+AUTODEL`, `AT+MARK`,
+  `AT+BRIGHTNESS`.
+- In router mode an unauthenticated, wrong-token or conflicting-source
+  datagram is dropped silently before any reply is built. `AT+AUTH` and
+  `AT+WSTA` responses carry the payloads shown below; the token fields are
+  redacted by the SDK repr/error/CLI output.
 
 ## Command Types (EXEC, SET, GET)
 
@@ -55,8 +94,9 @@ Set configuration or execute with parameters:
 - `AT+MARKS=<session>` - Get session bookmarks (bare `AT+MARKS` answers `Missing session_id`)
 - `AT+DOWNLOAD=<session/file>` - Start the transfer (bare `AT+DOWNLOAD` answers `Missing session_id`)
 - `AT+WIFI=<on|off>` - Start/stop Wi-Fi AP
-- `AT+WSTA=<ssid>,<psk>` - Join a router (STA mode); `on`/`off`/`scan`/`diag` variants — *experimental in 1.0.0*
-- `AT+UDP=<ip>,<port>` - Sync server for phone-less LAN sync; `auto,<0|1>` / `off` variants — *experimental in 1.0.0*
+- `AT+WSTA=<ssid>,<psk>` - Join a router (STA mode); `on`/`off`/`clear`/`scan`/`diag`/`ps<ms>` variants (BLE/USB only on this hardened branch) — *experimental in 1.0.0*
+- `AT+UDP=<ip>,<port>` - Sync server for phone-less LAN sync; `auto,<0|1>` / `off` variants (BLE/USB only) — *experimental in 1.0.0*
+- `AT+AUTH=<16hex>` - Authenticate the UDP peer with the STA session or sync token (UDP only)
 - `AT+USB=<on|off>` - Enable/disable USB CDC+MSC
 - `AT+LOG=<off|info|debug>` - Set SD log backend level
 - `AT+AUTODEL=<days|off>` - Auto-delete policy (stored and reported; nothing is deleted — see 3.3.6)
@@ -73,8 +113,8 @@ Query current configuration:
 - `AT+PAIR?` - Get pairing status
 - `AT+SN?` - Get serial number + device MAC
 - `AT+WIFI?` - Get Wi-Fi status (AP or STA, with `mode`, `supp`, `last_error`)
-- `AT+WSTA?` - Get Wi-Fi STA status
-- `AT+UDP?` - Get the sync server configuration
+- `AT+WSTA?` - Get Wi-Fi STA status (`configured`/`auth_bound`; never the PSK or token)
+- `AT+UDP?` - Get the sync server configuration (`has_token`, never the token)
 - `AT+USB?` - Get USB status
 - `AT+LOG?` - Get SD log backend status
 - `AT+AUTODEL?` - Get the auto-delete policy
@@ -959,10 +999,18 @@ AT+CANCEL
 
 Format the SD card using FATFS. Deletes all recordings.
 
+On this hardened branch FATFS **never auto-formats on mount**: boot, mount and
+media probing do not write the card (`CONFIG_FS_FATFS_MOUNT_MKFS=n` +
+`FS_MOUNT_FLAG_NO_FORMAT`). A blank, unformatted or exFAT card must be
+formatted explicitly with this command (or by a confirmed reset). The format
+path powers and initialises the card itself, so it also works on a card that
+was never mounted.
+
 **Request:**
 ```
 AT+FORMAT
 ```
+(BLE/USB only; refused over UDP with `Not allowed over UDP`.)
 
 **Response:**
 ```json
@@ -972,12 +1020,14 @@ AT+FORMAT
 ```
 
 **Error Cases:**
-- `{"ok":false,"msg":"SD card not mounted"}`
+- `{"ok":false,"msg":"SD card not mounted"}` — no card / disk init `-ENODEV`
 - `{"ok":false,"msg":"Recording or transfer active, stop first"}` — formatting
   unmounts the card and runs `f_mkfs`; it is refused while a recording or a
   file transfer still owns it. The FS log backend is stopped automatically
   before the format.
 - `{"ok":false,"msg":"Format failed"}` — `f_mkfs` did not succeed
+- `{"ok":false,"msg":"USB MSC active, disable USB first"}` — the card is
+  mounted on the host
 
 ### AT+AUTODEL - Auto-Delete Policy
 
@@ -1219,6 +1269,12 @@ AT+WIFI?
 }
 ```
 
+> **Transport (hardened branch):** `AT+WIFI=on` and `AT+WIFI?` are
+> **BLE/USB-only**; over UDP they answer `{"ok":false,"msg":"Not allowed over UDP"}`.
+> `AT+WIFI=off|0` is also accepted over UDP once the peer is authenticated
+> (STA: `AT+AUTH`; AP: no `AT+AUTH` required). A query while STA is running
+> does not return the AP password.
+
 > Sent over UDP, the reply would travel over the Wi-Fi it turns off. It goes
 > out first and the teardown follows it 300 ms later, so over UDP the reply
 > means *accepted*: a client that has to know asks `AT+WIFI?` over BLE.
@@ -1259,12 +1315,14 @@ AT+WIFI?
 - `connected`: Whether a client is connected
 - `mode`: `"ap"` (this command) or `"sta"` (see [AT+WSTA](#atwsta---wi-fi-sta-join-a-router))
 - `supp`: wpa_supplicant state of the interface (`SCANNING`, `COMPLETED`, `none` = interface down)
-- `last_error`: outcome of the most recent Wi-Fi bring-up, empty after a success
-  (e.g. `ok ap@4458ms`, `ap:no_result@1`, `ready_to`, `cold_retry -116`) — the field
-  has no console, so failures name their stage here
+- `last_error`: retained for reply compatibility, but `wifi_get_last_error()`
+  currently always returns `""` on this branch. The field is therefore always
+  empty; use `AT+WSTA=diag` (`supp`, `ev`, `calls`, `fault`, `resetreas`) for
+  diagnosis. Because failure messages are formatted with this empty string,
+  they can show empty parentheses (`Failed to connect ()`).
 
 All fields are additive: a host written for the pre-STA firmware can ignore
-`mode`, `supp` and `last_error`.
+`mode`, `supp` and `last_error`. In STA mode `AT+WIFI?` omits `password`.
 
 **State Change:** IDLE → WIFI_SYNC (on), WIFI_SYNC → IDLE (off)
 
@@ -1275,15 +1333,17 @@ All fields are additive: a host written for the pre-STA firmware can ignore
 - Cannot start recording while Wi-Fi is active
 - `AT+WIFI=on` always means **AP mode**: a running STA session is torn down first
 
-**Auto-off:** on battery the Wi-Fi closes 5 minutes after the last thing that
-used it (`CONFIG_CLIP_WIFI_IDLE_TIMEOUT_S`, 300; 0 disables) — a command or a
-file frame over UDP, a client joining or leaving the access point. It is the
+**Auto-off:** on battery the Wi-Fi closes 5 minutes after the last
+authenticated non-heartbeat UDP command or file frame, or an AP client joining
+or leaving (`CONFIG_CLIP_WIFI_IDLE_TIMEOUT_S`, 300; 0 disables). It is the
 same rule with a client associated and in STA mode
-([AT+WSTA](#atwsta---wi-fi-sta-join-a-router)). While the charger supplies the
-device the Wi-Fi stays up. Below the battery floor that refuses `AT+WIFI=on`,
-an open session closes 30 s after its last use; a transfer in progress
-finishes first. `AT+WSTA=diag` counts these switch-offs as `idle_offs`. The
-device sends `{"event":"wifi","status":"off"}` when it closes by itself.
+([AT+WSTA](#atwsta---wi-fi-sta-join-a-router)). While USB VBUS/charging
+supplies the device the Wi-Fi stays up. Below the battery floor (raw
+fuel-gauge SoC < 15 % or measured voltage < 3500 mV while discharging; the
+charger/VBUS bypasses both floors) an open session closes 30 s after its last
+use; a transfer or active UDP RTC stream in progress finishes first.
+`AT+WSTA=diag` counts these switch-offs as `idle_offs`. The device sends
+`{"event":"wifi","status":"off"}` when it closes by itself.
 
 **Bring-up robustness:** every Wi-Fi start power-cycles the nRF7002. The first
 power-on after a long idle can miss the bus driver's fixed handshake windows;
@@ -1301,12 +1361,15 @@ and ask `AT+WIFI?`. The same holds for `AT+WSTA=on` and `AT+WSTA=<ssid>,<psk>`.
 
 **Error Cases:**
 - `{"ok":false,"msg":"Missing argument (on/off)"}` / `"Invalid argument (use on/off)"`
-- `"Cannot start WiFi in current state"` / `"Failed to start WiFi AP"` / `"Failed to stop WiFi AP"`
-- `{"ok":false,"msg":"Battery too low, charge first"}` — `AT+WIFI=on` is
-  refused while discharging below `CONFIG_CLIP_WIFI_MIN_BATTERY_PERCENT`
-  (default 15%) or `CONFIG_CLIP_WIFI_MIN_BATTERY_MV` (default 3500 mV).
-  Charging / USB VBUS bypasses both floors; an AP that is already running is
-  reported with its credentials (no teardown).
+- `"Cannot start WiFi in current state"` / `"Failed to start WiFi AP"` /
+  `"Failed to stop WiFi AP"` / `"Failed to start STA"` / `"Failed to stop WiFi"`
+- `{"ok":false,"msg":"Battery too low, charge first"}` — `AT+WIFI=on` and
+  `AT+WSTA` are refused while discharging below
+  `CONFIG_CLIP_WIFI_MIN_BATTERY_PERCENT` (default 15%, raw gauge SoC) or
+  `CONFIG_CLIP_WIFI_MIN_BATTERY_MV` (default 3500 mV). Charging / USB VBUS
+  bypasses both floors; an AP that is already running is reported with its
+  credentials (no teardown).
+- `"Not allowed over UDP"` — `AT+WIFI=on` or `AT+WIFI?` sent over Wi-Fi UDP.
 - `"WiFi busy"` — an `AT+WIFI=off` arrived while a bring-up was still queued
   or in flight. The OFF was dropped (a newer ON supersedes it), not failed;
   wait for the AP to come up, then turn it off.
@@ -1317,6 +1380,11 @@ and ask `AT+WIFI?`. The same holds for `AT+WSTA=on` and `AT+WSTA=<ssid>,<psk>`.
 
 ### AT+WSTA - Wi-Fi STA (join a router)
 
+> **Hardened branch notice.** Based on official v1.0.0 (`8d85ac5`); command
+> syntax stays official, the LAN security model is ours (`AT+AUTH=<16hex>`,
+> token in `AT+WSTA` replies, BLE/USB-only configuration, UDP allowlist).
+> See [Wi-Fi — Hardened branch](../guide/wifi.md#hardened-branch-security-model-and-boundaries).
+
 > **Experimental in 1.0.0** — not part of the release's acceptance test: try it, but do not depend on it in production yet ([release notes](../release_notes/v1.0.0.md#experimental)).
 
 `AT+WIFI` makes the Clip an Access Point that the phone joins. `AT+WSTA` is the
@@ -1325,14 +1393,20 @@ share the LAN, and the phone keeps its internet connection (phones drop an AP
 that has no internet). The UDP protocol is unchanged — same port (8089), same
 frames — only the device address differs (leased by the router). To pick the
 network from a list instead of typing its name, [`AT+WSCAN`](#atwscan---networks-in-range-choose-a-router-from-a-list)
-lists what is in range.
+(BLE/USB only) lists what is in range.
+
+On this hardened branch every `AT+WSTA` form except `off`/`0` is **BLE/USB
+only**; `AT+WSTA=off` is also accepted over authenticated UDP. Joining or
+reconnecting returns a 16-hex STA session `token` and `auth_required:true`;
+the LAN UDP peer must then authenticate with `AT+AUTH=<token>` from the same
+socket before any other UDP command is accepted.
 
 **Request (connect with credentials):**
 ```
 AT+WSTA=<ssid>,<psk>
 ```
 
-**Request (reconnect with the saved credentials):**
+**Request (reconnect with the saved credentials, or re-fetch/rotate the token):**
 ```
 AT+WSTA=on
 ```
@@ -1340,6 +1414,11 @@ AT+WSTA=on
 **Request (leave the router — `AT+WIFI` is AP mode again):**
 ```
 AT+WSTA=off
+```
+
+**Request (clear saved STA credentials without touching the SD card):**
+```
+AT+WSTA=clear
 ```
 
 **Request (diagnostics):**
@@ -1354,17 +1433,17 @@ AT+WSTA=ps600
 ```
 
 `ps<ms>` sets how long the station stays awake after a transmit — the 802.11
-power-save behaviour of the router session. `0` disables power save; the range
-is 0–10000 ms, the default 600 ms (`CONFIG_CLIP_STA_PS_TIMEOUT_MS`). The value
-applies from the next association on and answers
+power-save behaviour of the router session. `0` disables power save
+(`AT+WSTA=ps0` applies it to the live session); the range is 0–10000 ms, the
+default 600 ms (`CONFIG_CLIP_STA_PS_TIMEOUT_MS`). It answers
 `{"ok":true,"data":{"ps_timeout_ms":600}}`.
 
-**Request (Query):**
+**Request (Query, BLE/USB only):**
 ```
 AT+WSTA?
 ```
 
-**Response (connected):**
+**Response (connect / reconnect / `AT+WSTA=on`):**
 ```json
 {
   "ok": true,
@@ -1372,53 +1451,108 @@ AT+WSTA?
     "mode": "sta",
     "ssid": "ASUS",
     "ip": "192.168.199.196",
-    "port": 8089
+    "port": 8089,
+    "auth_required": true,
+    "token": "<16hex>"
   }
 }
 ```
+
+**Response (Query):**
+```json
+{
+  "ok": true,
+  "data": {
+    "running": true,
+    "mode": "sta",
+    "ssid": "ASUS",
+    "ip": "192.168.199.196",
+    "port": 8089,
+    "supp": "COMPLETED",
+    "last_error": "",
+    "configured": true,
+    "auth_bound": false
+  }
+}
+```
+When not running the same query omits `ip`/`port` and reports
+`"running":false`, `mode` (`"sta"` or `"ap"`), the configured `ssid`, `supp`,
+`last_error`, `configured` and `auth_bound`.
 
 **Fields:**
 - `ssid`: the router SSID that was configured
 - `ip`: address leased by the router's DHCP — use this as the UDP target
 - `port`: UDP transfer port (8089)
+- `auth_required` (connect/reconnect): `true` for a STA session on this branch
+- `token` (connect/reconnect): 16-hex STA session token; returned once per
+  connect/`on` (redacted from SDK repr/logs and errors)
+- `configured` / `auth_bound` (query): saved credentials exist / a UDP peer is
+  currently bound. The query **never** returns the PSK or token.
 
 **Semantics:**
 - Arguments are split on the **first** comma: an SSID must not contain a
-  comma, a PSK may. SSID 1–32 chars, PSK 8–64 chars (empty = open network).
-  Both are stored in settings and survive a reboot.
+  comma, a PSK may. SSID 1–32 UTF-8 bytes with no control characters, comma,
+  `"` or `\`. PSK is empty (open network) or 8–63 printable ASCII characters
+  without `"` or `\`; a **64-hex raw PSK is rejected** (`64-hex PSK not
+  supported, use 8-63 chars`). A comma-less `AT+WSTA=clear` is the clear
+  subcommand; `AT+WSTA=clear,<psk>` is a normal credential command for a
+  network named `clear`. Both credential fields are stored as one atomic
+  CRC-protected record in settings and survive a reboot.
 - A connect typically takes ~10 s (dual-band scan + association + DHCP); the
-  command blocks until it succeeds or definitively fails (budget ~40 s).
+  firmware waits up to **58 s** (cold boot up to 2 s, up to two 20 s
+  association attempts, 15 s DHCP; `CONFIG_CLIP_WIFI_STA_CONNECT_TIMEOUT_S=20`,
+  `..._DHCP_TIMEOUT_S=15`) and the SDK allows 60 s. It blocks until it
+  succeeds or definitively fails.
+- **Idempotent `AT+WSTA=on`.** If STA is already operational, the link is
+  kept and the current session token is returned. If a UDP peer is bound and
+  no transfer/RTC stream is active, the token is rotated and the old binding
+  is revoked; the reply carries the new token.
+- `AT+WSTA=clear` (comma-less, BLE/USB only) stops a running STA session,
+  clears the saved SSID/PSK and `wifi_auto`, persists zeroed records, and
+  answers `{"configured":false,"mode":"ap"}`. It does not touch the SD card
+  or the UDP server/token.
 - A STA session closes by the same rule as the access point: 5 minutes
-  after the last command or transfer on battery (`AT+WIFI=on` below), not on
-  the charger. Otherwise it stays up until `AT+WSTA=off`, until an
-  `AT+WIFI=on|off` switches back to AP mode, or until the router drops the
-  device (the device then sends `{"event":"wifi","status":"off"}` and returns
-  to IDLE).
+  without an authenticated UDP command/file frame on battery, 30 s below the
+  battery floor, not on the charger/VBUS. Otherwise it stays up until
+  `AT+WSTA=off`, until `AT+WIFI=on|off` switches back to AP mode, or until
+  the router drops the device. After an unexpected link loss the worker
+  retries 3 rounds with 2 s / 5 s / 10 s back-off
+  (`CONFIG_CLIP_WIFI_STA_RECONNECT_MAX=3`), then tears down (and, with
+  `AT+UDP=auto,1`, schedules the unattended retry).
 - Compatibility: `AT+WIFI` keeps its pre-STA meaning (AP). While a STA
   session is up, `AT+WIFI=on` tears it down and brings up the AP.
-- `AT+WSTA=off` over UDP (the phone's fast sync on the router) is answered
-  before the link goes down: `{"ok":true,"data":{"mode":"ap"}}` means
-  *accepted*, the teardown follows the reply.
-- Same battery floor as `AT+WIFI=on` (15 % / 3500 mV unless charging).
+- `AT+WSTA=off` over authenticated UDP is answered before the link goes down:
+  `{"ok":true,"data":{"mode":"ap"}}` means *accepted*, the teardown follows
+  the reply 300 ms later. The session token is cleared.
+- Same battery floor as `AT+WIFI=on` (raw gauge SoC 15 % / 3500 mV unless
+  charging/VBUS).
 - **Recording is refused while a STA session is up**, exactly like the AP:
   `AT+START` answers `{"ok":false,"msg":"WiFi active, cannot record"}` (and
   the button shows *Cannot Record* / *WiFi Is On*). Send `AT+WSTA=off` first; the
   saved credentials reconnect with `AT+WSTA=on` afterwards.
-- The reverse holds too: `AT+WSTA` is refused (`"Cannot start Wi-Fi in current
-  state"`) while a recording runs or is paused.
+- The reverse holds too: `AT+WSTA` is refused while a recording runs or is
+  paused (`"Cannot start WiFi in current state"`).
 
 **Error Cases:**
 - `"Usage: AT+WSTA=<ssid>,<psk> | on | off"`, `"No credentials, use AT+WSTA=<ssid>,<psk>"`,
-  `"Invalid SSID (1-32 chars)"`, `"Invalid PSK (8-64 chars, or empty for open)"`
-- `"Battery too low, charge first"`, `"Cannot start WiFi in current state"`
+  `"Invalid SSID (1-32 chars)"`, `"Invalid SSID characters"`,
+  `"Invalid PSK (8-63 chars, or empty for open)"`, `"Invalid PSK characters"`,
+  `"64-hex PSK not supported, use 8-63 chars"`, `"Invalid credentials"`
+- `"Battery too low, charge first"`, `"Cannot start WiFi in current state"`,
+  `"Failed to start STA"`, `"WiFi busy"`, `"Failed to stop WiFi"`,
+  `"WiFi busy (OTA)"`, `"Token rotation failed"`,
+  `"Failed to clear credentials"`
 - `"Failed to save credentials"` — the settings store refused the new network
 - `"Usage: AT+WSTA=ps<ms 0-10000>"` — power-save argument out of range
-- `"Failed to start STA (<last_error>)"` — the request was refused
-- `"Failed to connect (<last_error> rc=<n> c=<on>/<off>/<connect>)"` /
-  `"STA start timed out (...)"` — association or DHCP failed. `<last_error>`
-  names the stage: `sta:req=<n>` (request rejected), `sta:no_result@<try>,<ms>`
-  (no association result), `sta:assoc=<status>@<try>,<ms>` (association failed),
-  `sta:dhcp_to@<try>` (no lease), `ready_to` / `rpu_boot=<n>` (radio did not come up).
+- `"STA start timed out"` — the 58 s connection budget expired
+- `"Auth failed (%s)"`, `"DHCP timeout (%s)"`, `"STA start timed out (%s)"`,
+  `"Failed to connect (%s)"`, `"64-hex PSK not supported"` — association or
+  DHCP failed. On this branch `wifi_get_last_error()` returns `""`, so the
+  `%s` detail is empty and the message shows empty parentheses; use
+  `AT+WSTA=diag` for `supp`/`ev`/`calls`.
+- `"Not allowed over UDP"` — `AT+WSTA` forms other than `off|0` sent over UDP.
+- `"Owner reset in progress"` / `"Data reset in progress, wait for the reboot"`
+  — the device is in an owner/reset gate.
 
 **Diagnostics (no console in the field):**
 - `AT+WSTA=scan` — active scan of both bands while Wi-Fi is off (~4–20 s, powers
@@ -1466,6 +1600,9 @@ interrupts stopped restarts with `resetreas` 2 and `fault` empty.
 ### AT+WSCAN - Networks in Range (choose a router from a list)
 
 > **Experimental in 1.0.0** — not part of the release's acceptance test: try it, but do not depend on it in production yet ([release notes](../release_notes/v1.0.0.md#experimental)).
+>
+> **Hardened branch:** `AT+WSCAN` and `AT+WSCAN?<page>` are **BLE/USB only**;
+> over UDP they answer `{"ok":false,"msg":"Not allowed over UDP"}`.
 
 `AT+WSTA=<ssid>,<psk>` needs the network's name typed in. `AT+WSCAN` lists
 what is in range, so a phone can offer a list instead: it scans both bands and
@@ -1539,6 +1676,14 @@ AT+WSCAN?<page>
 
 ### AT+UDP - Sync Server (phone-less LAN sync)
 
+> **Hardened branch (`feat/wifi-sta-router-mode-secure`, based on official
+> v1.0.0 `8d85ac5`):** command syntax stays official; the sync-token
+> authentication is our security model. `AT+UDP` (all forms and `AT+UDP?`) is
+> **BLE/USB only**; over UDP it answers
+> `{"ok":false,"msg":"Not allowed over UDP"}`. `AT+UDP=<ip>,<port>` issues a
+> persistent 16-hex `sync_token`, returned **once** in that reply; `AT+UDP?`
+> only reports `has_token`.
+
 > **Experimental in 1.0.0** — not part of the release's acceptance test: try it, but do not depend on it in production yet ([release notes](../release_notes/v1.0.0.md#experimental)).
 
 Tells the device where a "sync server" lives so recordings can be pulled
@@ -1552,6 +1697,11 @@ exactly those of the phone flow.
 **Request (set the server):**
 ```
 AT+UDP=192.168.199.10,8089
+```
+
+**Response (new token returned once):**
+```json
+{"ok":true,"data":{"host":"192.168.199.10","port":8089,"auto":false,"window_s":90,"token":"<16hex>"}}
 ```
 
 **Request (unattended sync on/off):**
@@ -1570,14 +1720,17 @@ AT+UDP=off
 AT+UDP?
 ```
 
-**Response:**
+**Response (auto / off / query — token never repeated):**
 ```json
-{"ok":true,"data":{"host":"192.168.199.10","port":8089,"auto":true,"window_s":90}}
+{"ok":true,"data":{"host":"192.168.199.10","port":8089,"auto":true,"window_s":90,"has_token":true}}
 ```
+After `AT+UDP=off` the reply/query shows
+`{"host":"","port":0,"auto":false,"window_s":90,"has_token":false}`.
 
 **Fields:**
 - `host`: server IPv4 (dotted quad). Empty = no server; nothing is announced.
-- `port`: server UDP port (1–65535, default 8089 — the device's own port).
+- `port`: server UDP port (1–65535, default 8089 — the device's own port);
+  `0` after `AT+UDP=off`.
 - `auto`: unattended sync. When set, the device joins the saved router by
   itself (`AT+WSTA` credentials) **after a recording stops**, **at boot** and
   **after the router dropped it** — but only while the card holds recordings.
@@ -1589,9 +1742,20 @@ AT+UDP?
   closes Wi-Fi and starts the recording automatically (unsynced files remain on
   the card for the next window).
 - `window_s`: `CONFIG_CLIP_STA_WINDOW_S` (default 90).
+- `token`: 16-hex persistent sync token, present only in the reply that sets
+  a server (redacted from SDK repr/logs/errors).
+- `has_token`: whether a sync token is stored; always present in query/auto/off
+  replies.
 
-Both settings persist in settings (cleared by `AT+FACTORY`, like the other
-`config/` keys).
+The server record (host, port, auto, token) is stored atomically as one
+CRC-protected settings record and cleared by `AT+FACTORY` / `AT+PAIR=reset` /
+a new BLE bond like the other `config/` keys. Replacing it writes a disabled
+tombstone first so a power cut cannot mix old and new target/token; if the
+first write fails, RAM is disabled and the command returns
+`Failed to save setting`, while an old persisted record/tombstone may still
+remain physically on flash (fail-closed, not claimed erased). Setting a new
+server or `off` revokes the old bound UDP peer and bumps the authorization
+generation, forcing a fresh `AT+AUTH`.
 
 **Announcement (device → server, UDP frame type `0x40`):**
 ```json
@@ -1602,24 +1766,91 @@ Both settings persist in settings (cleared by `AT+FACTORY`, like the other
 `dev` is the chip's 64-bit FICR device id (16 hex chars, stable across
 firmware updates; also in `AT+DEVICE?`). `sessions` is the number of
 recordings on the card (`-1` if the card is not mounted). Three copies go out
-0/300/600 ms apart; `status:"off"` is sent once before the link goes down.
-The announcement does not change where the device sends its replies: a
-command that reaches it between two copies (the server's first `AT+LIST`
-does) is answered to the socket that sent it.
-The server learns the device's address from the datagram's source and the
-`ip`/`port` fields, then pulls (see [UDP File Transfer](udp.md)).
+at about 50/350/650 ms (`ANNOUNCE_GAP_MS=300`); `status:"off"` is sent once
+before the link goes down. The announcement never contains a token and does
+not change where the device sends its replies: a command that reaches it
+between two copies (the server's first `AT+LIST` does) is answered to the
+socket that sent it. The server learns the device's address from the
+datagram's source and the `ip`/`port` fields, then pulls (see
+[UDP File Transfer](udp.md)).
 
-**Security:** in STA mode the device accepts UDP commands from the
-configured server only — the AT port has no authentication and the router
-LAN can reach it. On the device's own access point every station has the
-per-device password, so there a server is no restriction: the phone's fast
-sync is served whoever the server is. Without a server the port stays open
-to whoever knows the AP password — as before.
+**Security (hardened branch):**
+- In **STA mode** the LAN UDP server requires `AT+AUTH=<16hex>` from the same
+  `(IP, port)` before any other datagram is accepted. A peer may authenticate
+  with the STA session token or with the persistent sync token, and the sync
+  token is accepted only when the datagram's source IP equals the configured
+  `AT+UDP` server IP. The `(IP, port)` binding is then exact.
+- In **AP mode** no `AT+AUTH` is required (phones on the ClipAP need only the
+  per-device AP password), but the same UDP allowlist applies and the
+  configured-server source filter does not restrict AP stations.
+- `AT+UDP`, `AT+UDP?` and `AT+WSTA` credential/configuration forms are
+  BLE/USB-only; a LAN host cannot retarget the sync server or read tokens.
+- The SDK's `LanSyncServer(token=..., device_tokens=...)` and
+  `clip.sync-server --token <16hex>` perform `AT+AUTH` with the sync token
+  (per-device tokens may be keyed by device id or SN).
 
 **Error Cases:**
 - `"Usage: AT+UDP=<ip>,<port> | auto,<0|1> | off"`, `"Usage: AT+UDP=<ip>,<port> (IPv4 dotted quad)"`, `"Invalid port (1-65535)"`
 - `"No server, use AT+UDP=<ip>,<port> first"` — `auto,1` needs a target
-- `"Usage: AT+UDP=auto,<0|1>"` / `"Failed to save setting"`
+- `"Usage: AT+UDP=auto,<0|1>"` / `"Failed to save setting"` /
+  `"Token generation failed"` / `"Failed to restart UDP server"` /
+  `"UDP restart failed"` / `"WiFi busy"` / `"Failed to stop WiFi"`
+- `"Not allowed over UDP"` — any `AT+UDP` form sent over LAN UDP
+
+### AT+AUTH - UDP Session Authentication
+
+> **Hardened branch (`feat/wifi-sta-router-mode-secure`, based on official
+> v1.0.0 `8d85ac5`):** `AT+AUTH=<16hex>` is our security addition on top of
+> the official command protocol; it binds the UDP peer `(IP, port)` in STA
+> mode to a session or sync token. BLE/USB configuration and all official
+> Router Mode commands keep their official forms.
+
+Authenticates the sender of a UDP datagram in STA (router) mode and binds the
+device to that exact peer `(IP, port)`. **UDP-only**: over BLE/USB it answers
+`{"ok":false,"msg":"Not allowed"}`.
+
+**Request (first datagram from the UDP socket):**
+```
+AT+AUTH=<16hex>
+```
+The value is the STA session token returned by `AT+WSTA=<ssid>,<psk>` /
+`AT+WSTA=on`, or the persistent sync token returned once by
+`AT+UDP=<ip>,<port>` (the sync token is accepted only from the configured
+server IP). Optional CR/LF is accepted; the exact 16 hex characters are
+compared in constant time (case-insensitive).
+
+**Response (STA mode, valid token):**
+```json
+{"ok":true,"data":{"auth":"bound"}}
+```
+
+**Response (AP mode):**
+```json
+{"ok":true,"data":{"auth":"not_required"}}
+```
+
+**Semantics:**
+- The token is validated in the UDP receive layer *before* the AT handler:
+  a missing, malformed, wrong, expired or conflicting-source `AT+AUTH` is
+  silently dropped (no reply). Until a valid `AT+AUTH` arrives in STA mode,
+  every other UDP datagram — including heartbeats and AT commands — is
+  dropped.
+- Once bound, only datagrams from the exact bound `(IP, port)` are accepted.
+  A valid `AT+AUTH` repeated from the already-bound peer is accepted
+  (idempotent retry; the SDK retries every 1.5 s for about 5 s to ride out
+  802.11 power save). A valid `AT+AUTH` from a different peer while a binding
+  exists is dropped (`WIFI_UDP_AUTH_BIND_CONFLICT`); the firmware rotates the
+  token and revokes the old binding on `AT+WSTA=on` (idle session) or on a
+  new sync-server configuration.
+- `AT+WSTA=off`, `AT+WIFI=off`, link loss and teardown clear the session
+  token and revoke the binding. `AT+AUTH` is redacted from logs and from SDK
+  error messages; the token itself is never echoed.
+- The SDK performs this handshake automatically when `UdpTransport(...,
+  token=...)` connects or when `ClipClient.connect_router_udp(router)` is
+  used; `token=None` keeps the official AP-mode behaviour (heartbeat only, no
+  `AT+AUTH`).
+- See [Wi-Fi — Hardened branch](../guide/wifi.md#hardened-branch-security-model-and-boundaries)
+  and [UDP File Transfer — STA authentication](udp.md#sta-authentication-hardened-branch).
 
 ### AT+WIFICFG - Wi-Fi Channel / Regulatory Domain
 
@@ -1727,6 +1958,16 @@ remounts the card for the firmware.
 Control the SD card log backend (`/SD:/LOG`, rotating files). Useful for post-mortem
 debugging on a device without the UART console (e.g. the production image).
 
+> **Hardened branch reality:** `CONFIG_LOG_RUNTIME_FILTERING=n` and every
+> module is compiled at `LOG_LEVEL_ERR` or `LOG_LEVEL_NONE`. The image keeps
+> only ten `LOG_ERR` call sites (config settings-load stuck, ble pairing
+> without bond, wifi AP password unavailable, at_commands reset erase and
+> Factory reset config, wifi_udp UDP socket failed, audio start, storage SD
+> resume, transfer SD down, battery charge-error clear failed). `AT+LOG=info`
+> / `debug` activate the SD backend and report the requested mode, but they
+> **cannot raise compiled-out INFO/DBG records** — expect only those ten ERR
+> records. `AT+LOG=off|info|debug` is BLE/USB-only.
+
 **Request (Set):**
 ```
 AT+LOG=off
@@ -1759,18 +2000,26 @@ AT+LOG?
 | Mode | Behavior |
 |------|----------|
 | `off` | Deactivates the FS log backend; the SD card is then free to idle power-gate (lowest idle current) |
-| `info` | Ensures the SD is mounted, then logs at INF level and above to `/SD:/LOG` |
-| `debug` | Same as `info` but at DBG level. **Debug image only**; production rejects it because DBG records are not compiled (`CONFIG_LOG_MAX_LEVEL=3`) |
+| `info` | Ensures the SD is mounted, activates the FS backend and requests INF filtering. On this branch the compiled modules are at ERR/NONE, so only the ten compile-time ERR records can be emitted |
+| `debug` | Same as `info` but requests DBG filtering. **Debug image only**; production rejects it because DBG records are not compiled (`CONFIG_LOG_MAX_LEVEL=3`). On the debug image it is accepted and reported as `debug`, but no DBG records exist to emit |
 
 **Notes:**
-- Boot default follows the build: the **debug** image enables `info` at boot; the
-  **production** image defaults to `off`. `AT+LOG` overrides this at runtime.
-- The production image has UART disabled; use `AT+LOG=info` when you want logs
-  written to `/SD:/LOG` (128KB × 20, circular overwrite).
+- Boot default follows the build: the **debug** image activates the FS
+  backend at boot; the **production** image defaults to `off`. `AT+LOG`
+  overrides this at runtime.
+- The production image has UART disabled; use `AT+LOG=info` when you want the
+  ten compiled ERR records written to `/SD:/LOG` (128KB × 20, circular
+  overwrite). `AT+LOG=debug` returns `Debug log not available in this build`
+  there.
 - Enabling the backend (`info`) keeps the SD mounted, which raises idle
   current — use for diagnostics, then set `off` to restore low-power idle.
-- The query reports the backend's active level: `off`, `info`, or `debug`
-  (`debug` can only be active on a debug image).
+- The query reports the active backend mode: `off`, `info`, or `debug`.
+- **Redaction:** the pure-C `at_log` helpers mask arguments/response bodies of
+  `WSTA`, `WIFI`, `AUTH` and `UDP` (only the `{"ok":true|false}` envelope),
+  but on this branch the firmware does not emit those log calls; sensitive
+  command arguments and responses are not written to the SD log. Unknown
+  commands are logged without their arguments. The SDK applies the same
+  redaction to reprs, exceptions and CLI JSON output.
 
 **Error Cases:**
 - `{"ok":false,"msg":"Missing log mode"}` / `"Log mode must be off, info or debug"`
@@ -1845,7 +2094,7 @@ failed to parse on every client.)
 AT+PAIR=reset
 ```
 
-**Response (Reset):**
+**Response (Reset — accepted/pending, never "completed"):**
 ```json
 {
   "ok": true,
@@ -1857,21 +2106,39 @@ AT+PAIR=reset
 - "paired": Bonded to a host
 - "unpaired": Not bonded
 
-**Side Effects of Reset** (unpair with a privacy wipe — the timings were
-measured on hardware with the time set):
+**Hardened branch reset behaviour:** `AT+PAIR=reset` is BLE/USB-only (refused
+over UDP). A persisted crash-recoverable reset transaction
+(`config/reset_txn`: op/gen/phase + SD media state) is written first, the radio
+is forced off, and the reply **acknowledges acceptance only**. The worker then
+runs the phases in order — (1) wipe STA SSID/PSK, UDP host/port (to `0`),
+`auto` and sync token with volatile writes + zeroed persisted records, flush,
+regenerate the AP password, wipe the owner marker; (2) SD step (below);
+(3) clear and verify every BLE bond and its persisted keys; (4) verify the
+fixed-page SN A/B backup and rebuild the LittleFS settings filesystem last,
+rewriting the reset transaction/marker as its first record; (5) finish the
+transaction and reboot. Failures keep the gate active and retry in the
+background (2 s), and the recovery set (`AT+REBOOT`, `AT+PAIR=reset`,
+`AT+FACTORY=confirm|yes`) stays reachable; all other commands answer
+`Owner reset in progress` / `Data reset in progress, wait for the reboot`.
+While the gate is active `AT+START`, the button and `AT+DOWNLOAD` are refused.
 
-| After the command | What happens |
-|---|---|
-| 0.2 s | The reply. It goes out first: clearing the bonds drops the very link it travels on, and done before the reply no client ever saw it — every app sat out its whole command timeout, which is what "unpair takes forever" was |
-| 0.5 s | The reset starts: bonds cleared, settings saved |
-| 1.4 s | The BLE link drops (the host is no longer paired) |
-| 1.4 – 10.8 s | The settings area is rebuilt (~7 s), then the card is formatted (~1 s): all recordings are erased |
-| 14.1 s | Back after the reboot and advertising, unbonded, with an empty card |
-
-From the command until the reboot nothing can write to the card: `AT+START`
-and the button answer `"Data reset in progress, wait for the reboot"`, and so
-does `AT+DOWNLOAD`. The card erase is deferred to background work because
-removing a card full of recordings can take FATFS minutes.
+**SD step on this branch:** only the explicitly confirming boot may format
+the card. The worker probes the slot at the disk layer (`disk_access_init` +
+sector-0 CRC32 fingerprint). A card present is bound to the transaction before
+formatting; a card that differs (or appears later) parks as `MISMATCH`,
+revokes the RAM authorization and requires an explicit re-confirmation by
+issuing `AT+PAIR=reset` (or `AT+FACTORY=confirm`) again. Only
+`DISK_STATUS_NOMEDIA`/`-ENODEV` from init counts as no card
+(`sd_no_card=true`, which means **not erased**); timeouts/`-EIO` are probe
+errors/park, never "no card". A reboot before the SD phase completes parks the
+transaction as `MISMATCH` too. The fingerprint hashes only sector 0, so a card
+swapped in the same boot with identical sector-0 content is indistinguishable.
+The old measured timings (reply 0.2 s, reset start 0.5 s, link drop 1.4 s,
+settings rebuild + card format ~14 s) remain the reference order of
+magnitude; a full card can take minutes to format. The PAIR settings rebuild
+has a millisecond power-loss window between the LittleFS superblock erase and
+the first rewritten transaction record (credentials, SD and bonds are already
+done before the rebuild).
 
 > Pairing is still accepted while the card is being erased. A bond made in
 > that window sits in the settings area that is rebuilt right after it, so it
@@ -1880,7 +2147,14 @@ removing a card full of recordings can take FATFS minutes.
 **Error Cases:**
 - `{"ok":false,"msg":"Use AT+PAIR=reset"}` — any other argument
 - `"Recording or transfer active, stop first"` / `"USB MSC active, disable USB first"` — the guards
-- `"Failed to schedule SD erase"` — the reset did not start
+- `"Failed to schedule SD erase"` / `"Failed to arm reset"` /
+  `"Failed to schedule reset worker"` — the reset did not start
+- `"WiFi busy"` / `"Failed to stop WiFi"` — the radio could not be forced off
+- `"Reset failed"` — a repeated pending confirmation failed (re-authorization
+  persist failure)
+- `"Not allowed over UDP"` — sent via LAN UDP
+- `{"ok":true,"msg":"Pair reset pending","data":{"rebooting":true,"sd_erase":"pending"}}`
+  — repeated while the same transaction is pending
 
 ### AT+GC - Cleanup Empty Sessions (on demand)
 
@@ -1947,11 +2221,16 @@ created, an I/O error); the card is empty only while it is 0.
 
 ### AT+SN - Product Serial Number
 
-Factory-written device serial number. Stored in the `sn` subtree of the
-LittleFS settings file — survives `AT+FACTORY` (which only resets config
-keys) and app reflash; **lost** if the settings file itself is wiped (MCUboot
-erase-settings, or the corrupt-settings watchdog wipe) — re-write it after
-such a recovery.
+Factory-written device serial number. On this branch the authoritative copies
+are the fixed-page A/B pair at the top of flash (separate from the settings
+filesystem), mirrored best-effort to `/lfs/sn.bin`, with the LittleFS
+settings `sn` key as the tertiary copy/migration source. The fixed pair
+survives `AT+FACTORY`, `AT+PAIR=reset` (whose settings rebuild erases the
+LittleFS superblock, so the `sn.bin`/settings copies alone are not trusted),
+app reflash and MCUboot erase-settings; an unprogrammed (empty) SN stays
+empty. Resets verify that at least one fixed-page slot matches the SN before
+and after the destructive steps and fail closed if it cannot be preserved.
+`AT+SN` itself is BLE/USB-only.
 
 The query also returns the device's BLE MAC (`bt_id_get` identity address) so
 a factory station can read the MAC, look up the SN bound to it in its own
@@ -2001,40 +2280,57 @@ first write is verified too (catches a station addressing the wrong device).
 
 ### AT+FACTORY - Factory Reset
 
-Restore all settings to factory defaults.
+Restore all settings to factory defaults. **BLE/USB-only** on this hardened
+branch.
 
 **Request:**
 ```
 AT+FACTORY=confirm
 ```
+`confirm` and `yes` (case-insensitive) are accepted.
 
-**Error Cases (guards):**
-- `{"ok":false,"msg":"Recording or transfer active, stop first"}` — refused while the card is held (a start that is still initialising counts)
-- `{"ok":false,"msg":"Factory reset failed (SD format) — recordings NOT erased"}` — settings were reset but the SD format failed; bonds are NOT cleared and the device does NOT reboot (previously this replied ok:true and continued)
-
-**Response:**
+**Response (accepted/pending — the reply never claims completion):**
 ```json
 {
   "ok": true,
-  "msg": "Factory reset complete, rebooting..."
+  "msg": "Factory reset accepted, rebooting...",
+  "data": { "rebooting": true, "pending": true, "sd_erased": "pending" }
 }
 ```
 
-**Side Effects:**
-- Clears all NVS configuration
-- Clears BLE pairing
-- Deletes ALL recordings from SD card
-- Reboots device
+**The reset runs as a persisted transaction (same machinery as `AT+PAIR=reset`,
+`clip_reset_txn`):**
+- Clears all configuration, including STA SSID/PSK, UDP host/port (to `0`),
+  `auto` and sync token, and regenerates the AP password
+- Clears and verifies BLE pairing/bonds
+- Formats the SD card only under the explicit-confirmation media authorization
+  rules (SD step, mismatch/re-confirm and `sd_no_card` semantics above)
+- Verifies the SN fixed-page A/B backup survives
+- Reboots the device
 
-> The card is formatted in the command's own thread, before the reply. From
-> the start of the format until the reboot nothing can write to the card:
-> `AT+START` and the button answer `"Data reset in progress, wait for the
-> reboot"`.
+Failures in the background keep the gate active (`Owner reset in progress` /
+`Data reset in progress, wait for the reboot`) and retry; only the recovery
+set (`AT+REBOOT`, `AT+PAIR=reset`, `AT+FACTORY=confirm|yes`) is accepted while
+the reset is pending. Repeating the command while the same transaction is
+pending accepts it (after re-authorization) and replies a pending message
+again (or `Reset failed` if re-authorization cannot be persisted).
+
+> From the start of the reset until the reboot nothing can write to the card:
+> `AT+START`, the button and `AT+DOWNLOAD` answer `"Data reset in progress,
+> wait for the reboot"`.
 
 **Error Cases:**
-- `{"ok":false,"msg":"Add 'confirm' or 'yes' to proceed"}` / `"Factory reset failed"`
+- `{"ok":false,"msg":"Add 'confirm' or 'yes' to proceed"}`
+- `{"ok":false,"msg":"Recording or transfer active, stop first"}`
+- `"USB MSC active, disable USB first"` / `"Factory reset failed (SD format) — recordings NOT erased"`
+  (legacy wording; current code reports `"Factory reset: config %d"` /
+  `"Factory reset incomplete, retrying"` and keeps the gate)
+- `"Failed to arm reset"` / `"Failed to schedule reset worker"` /
+  `"Failed to stop WiFi"` / `"WiFi busy"` / `"Reset failed"`
+- `"Not allowed over UDP"`
 
-**Warning:** Requires "confirm" parameter to prevent accidental execution.
+**Warning:** Requires the `confirm` (or `yes`) parameter to prevent accidental
+execution.
 
 ### AT+REBOOT - Reboot Device
 
@@ -2115,12 +2411,13 @@ Every command links to its section on this page.
 | [AT+DEVICE](#atdevice---device-name) | QUERY/EXEC | Advertised device name |
 | [AT+NAME](#atname---user-defined-device-name) | SET/QUERY | User-defined device name |
 | [AT+WIFI](#atwifi---wi-fi-ap-control) | SET/QUERY | Access-point mode (`<on|off>`); bare `AT+WIFI` asks for the argument |
-| [AT+WSTA](#atwsta---wi-fi-sta-join-a-router) | SET/QUERY/EXEC | Router mode: join a network, `on`/`off`/`scan`/`diag`/`ps<ms>` — *experimental in 1.0.0* |
-| [AT+WSCAN](#atwscan---networks-in-range-choose-a-router-from-a-list) | SET/QUERY/EXEC | The networks in range, strongest first, in pages (`?<page>`) — *experimental in 1.0.0* |
-| [AT+UDP](#atudp---sync-server-phone-less-lan-sync) | SET/QUERY/EXEC | Sync server for phone-less LAN sync — *experimental in 1.0.0* |
+| [AT+WSTA](#atwsta---wi-fi-sta-join-a-router) | SET/QUERY/EXEC | Router mode: join a network, `on`/`off`/`clear`/`scan`/`diag`/`ps<ms>` (BLE/USB only except `off`) — *experimental in 1.0.0* |
+| [AT+WSCAN](#atwscan---networks-in-range-choose-a-router-from-a-list) | SET/QUERY/EXEC | The networks in range, strongest first, in pages (`?<page>`); BLE/USB only — *experimental in 1.0.0* |
+| [AT+UDP](#atudp---sync-server-phone-less-lan-sync) | SET/QUERY/EXEC | Sync server for phone-less LAN sync; emits the sync token once; BLE/USB only — *experimental in 1.0.0* |
+| [AT+AUTH](#atauth---udp-session-authentication) | SET | Authenticate the UDP peer with a 16-hex session/sync token (UDP only) |
 | [AT+WIFICFG](#atwificfg---wi-fi-channel--regulatory-domain) | SET/QUERY | Wi-Fi channel and regulatory domain |
 | [AT+USB](#atusb---usb-cdcmsc-control) | SET/QUERY | USB CDC and mass storage (`<on|off>`); bare `AT+USB` asks for the argument |
-| [AT+LOG](#atlog---sd-log-backend-control) | SET/QUERY/EXEC | SD log backend level |
+| [AT+LOG](#atlog---sd-log-backend-control) | SET/QUERY/EXEC | SD log backend level (this branch retains only ten compile-time ERR records) |
 | [AT+POWEROFF](#atpoweroff---power-off) | EXEC | Power off |
 | [AT+PAIR](#atpair---bluetooth-pairing) | SET/QUERY | Bluetooth pairing |
 | [AT+GC](#atgc---cleanup-empty-sessions-on-demand) | EXEC | Remove empty session leftovers |

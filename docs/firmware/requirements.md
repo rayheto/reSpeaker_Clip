@@ -159,7 +159,7 @@ reSpeaker Clip is a portable Bluetooth recording device that provides high-quali
 
 **FR-2.1.5**: The system shall handle SD card write errors gracefully (close file, continue recording without storage)
 
-**FR-2.1.6**: The system shall persist logs to the SD card for field debugging (`CONFIG_LOG_BACKEND_FS=y`, stored in `/SD:/LOG/`, rotating 128 KiB files x20 max, circular overwrite; default INF level in the debug build, runtime-switchable via `AT+LOG=off|info|debug`)
+**FR-2.1.6**: The system shall persist logs to the SD card for field debugging (`CONFIG_LOG_BACKEND_FS=y`, stored in `/SD:/LOG/`, rotating 128 KiB files x20 max, circular overwrite; default INF level in the debug build, runtime-switchable via `AT+LOG=off|info|debug`). On the hardened branch (`feat/wifi-sta-router-mode-secure`) `CONFIG_LOG_RUNTIME_FILTERING=n`, all modules compile at ERR/NONE and only ten `LOG_ERR` call sites remain; `AT+LOG` cannot raise INFO/DBG records (see [Wi-Fi — Hardened branch](../guide/wifi.md#hardened-branch-security-model-and-boundaries))
 
 #### 3.2.2 Session Organization
 
@@ -556,7 +556,7 @@ Two exceptions exist only in the experimental `CONFIG_CLIP_STA_RECORDING` build 
 
 **NFR-5.2**: The system shall log errors for debugging (configurable log level via Kconfig)
 
-**NFR-5.2a**: The system shall persist logs to the SD card (`/SD:/LOG/`) for field debugging. Logs are stored in rotating files (128 KiB each, max 20 files) with circular overwrite; the debug build defaults to INF level and the level is runtime-controlled by `AT+LOG=off|info|debug`. This enables post-mortem analysis of issues that occur in the field without requiring a live serial connection.
+**NFR-5.2a**: The system shall persist logs to the SD card (`/SD:/LOG/`) for field debugging. Logs are stored in rotating files (128 KiB each, max 20 files) with circular overwrite; the debug build defaults to INF level and the level is runtime-controlled by `AT+LOG=off|info|debug`. On the hardened branch the compiled log floor is ERR/NONE with only ten `LOG_ERR` sites and `CONFIG_LOG_RUNTIME_FILTERING=n`, so `AT+LOG=info|debug` cannot raise INFO/DBG records. This enables post-mortem analysis of issues that occur in the field without requiring a live serial connection.
 
 **NFR-5.3**: The system shall provide version information via AT+VERSION
 

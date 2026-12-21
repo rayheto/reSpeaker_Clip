@@ -11,6 +11,7 @@ import sys
 from typing import Any
 
 from .client import ClipClient
+from .policy import redact_mapping
 from .transports import BleTransport, UdpTransport
 
 
@@ -21,6 +22,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--name", default="Clip", help="BLE scan name substring (default: Clip)")
     parser.add_argument("--host", default="192.168.4.1", help="Wi-Fi UDP host")
     parser.add_argument("--port", type=int, default=8089, help="Wi-Fi UDP port")
+    parser.add_argument("--token", help="16-hex AT+AUTH token for STA (router) mode; omit for AP mode")
     sub = parser.add_subparsers(dest="action", required=True)
     for action in ("status", "battery", "storage", "sessions", "version"):
         sub.add_parser(action)
@@ -48,7 +50,7 @@ async def _execute(args: argparse.Namespace) -> Any:
     transport = (
         BleTransport(address=args.address, name=args.name)
         if args.transport == "ble"
-        else UdpTransport(host=args.host, port=args.port)
+        else UdpTransport(host=args.host, port=args.port, token=args.token)
     )
     async with ClipClient(transport) as client:
         if args.action == "status":
@@ -86,5 +88,5 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:
         print(f"clip-sdk: {exc}", file=sys.stderr)
         return 1
-    print(json.dumps(_serialize(result), ensure_ascii=False, indent=2))
+    print(json.dumps(redact_mapping(_serialize(result)), ensure_ascii=False, indent=2))
     return 0

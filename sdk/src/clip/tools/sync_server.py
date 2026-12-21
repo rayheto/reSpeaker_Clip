@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 from pathlib import Path
+import sys
 import time
 
 from ..sync_server import DeviceAnnouncement, LanSyncServer, SyncOutcome
@@ -22,11 +23,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--output", "--out", dest="output", type=Path, default=Path("recordings"),
                         help="root directory for downloaded recordings (default: recordings)")
     parser.add_argument("--delete", action="store_true",
-                        help="delete each session on the Clip after a verified download")
+                        help="not supported over LAN UDP on this branch: AT+DELETE is BLE/USB-only")
     parser.add_argument("--close-wifi", action="store_true",
                         help="send AT+WSTA=off right after a clean sync to save device battery")
     parser.add_argument("--devices", default="",
                         help="comma-separated allowlist of device IDs (dev) or serial numbers (sn)")
+    parser.add_argument("--token", default=None,
+                        help="16-hex sync token from AT+UDP=<ip>,<port> (required for STA-mode devices)")
+    parser.add_argument("--device-token", action="append", default=[], metavar="DEV=TOKEN",
+                        help="per-device sync token (device id or SN); may be repeated")
     parser.add_argument("--cooldown", type=float, default=10.0,
                         help="seconds to ignore duplicate announcements per device (default: 10)")
     parser.add_argument("--poll", type=float, default=0.0,
@@ -64,6 +69,33 @@ def _print_outcome(outcome: SyncOutcome) -> None:
 
 
 async def run(args: argparse.Namespace) -> int:
+    if args.delete:
+        print(
+            "sync-server: --delete is not supported over LAN UDP on this hardened branch: "
+            "the firmware refuses AT+DELETE over UDP. Clean up recordings over BLE or USB "
+            "(for example with clip.sync --transport ble --delete). Nothing was sent.",
+            file=sys.stderr,
+            flush=True,
+        )
+        return 2
+    device_tokens: dict[str, str] = {}
+    for item in getattr(args, "device_token", []) or []:
+        if "=" not in item:
+            print(
+                "sync-server: --device-token must be DEV=TOKEN (16 hex characters)",
+                file=sys.stderr,
+                flush=True,
+            )
+            return 2
+        dev_id, token = item.split("=", 1)
+        if not dev_id or not token:
+            print(
+                "sync-server: --device-token must be DEV=TOKEN (16 hex characters)",
+                file=sys.stderr,
+                flush=True,
+            )
+            return 2
+        device_tokens[dev_id] = token
     allowed = {item.strip() for item in args.devices.split(",") if item.strip()} or None
     server = LanSyncServer(
         output_dir=args.output,
@@ -75,13 +107,16 @@ async def run(args: argparse.Namespace) -> int:
         cooldown_seconds=args.cooldown,
         poll_interval=args.poll,
         session_timeout=args.timeout,
+        token=getattr(args, "token", None),
+        device_tokens=device_tokens or None,
         on_announcement=_print_announcement,
         on_sync=_print_outcome,
     )
+    auth_note = ", auth=token" if (server.token or server.device_tokens) else ""
     async with server:
         print(
             f"[{_ts()}] listening on {args.bind}:{server.bound_port}, "
-            f"saving to {args.output.resolve()}",
+            f"saving to {args.output.resolve()}{auth_note}",
             flush=True,
         )
         if args.once:

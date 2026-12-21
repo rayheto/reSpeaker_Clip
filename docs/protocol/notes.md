@@ -47,6 +47,10 @@ These message strings appear across commands (exact text from the handlers):
 | `recording active, stop first` / `transfer active, cancel first` | `AT+USB=on` while the device is busy |
 | `WiFi active, cannot record` | `AT+START` while Wi-Fi is up |
 | `Cannot start WiFi in current state` | `AT+WIFI=on` while recording/transferring |
+| `Not allowed over UDP` | A BLE/USB-only command sent over LAN UDP (hardened branch transport policy) |
+| `Not allowed` | `AT+AUTH` sent over BLE/USB (UDP-only), or an unknown transport |
+| `64-hex PSK not supported, use 8-63 chars` | `AT+WSTA` given a 64-character PSK (8–63 printable ASCII or empty only) |
+| `Owner reset in progress` / `Data reset in progress, wait for the reboot` | An owner handoff or `AT+PAIR=reset`/`AT+FACTORY=confirm` transaction is gated; only `AT+REBOOT`, `AT+PAIR=reset`, `AT+FACTORY=confirm\|yes` are accepted |
 
 ### 8.3 Recovery
 
@@ -63,8 +67,13 @@ These message strings appear across commands (exact text from the handlers):
 
 | Operation | Timeout |
 |-----------|---------|
-| Reboot after a command | 500 ms (`AT+REBOOT`, `AT+FACTORY`) |
-| Wi-Fi bring-up | up to 40 s; router mode waits 45 s for the association and 25 s for the address |
+| Reboot after a command | 500 ms (`AT+REBOOT`, `AT+DFU`); `AT+PAIR=reset`/`AT+FACTORY=confirm` reply first and run a background transaction (~14 s on the bench with a small card) |
+| Wi-Fi AP bring-up | up to 40 s (`AT+WIFI=on` wait) |
+| Wi-Fi STA (router) bring-up | 58 s budget: cold boot up to 2 s + up to 2 × 20 s association (`CONFIG_CLIP_WIFI_STA_CONNECT_TIMEOUT_S=20`) + 15 s DHCP (`..._DHCP_TIMEOUT_S=15`); SDK client allows 60 s. Foreground reconnect after link loss: 2 s / 5 s / 10 s back-off, 3 rounds (`..._RECONNECT_MAX=3`) |
+| Wi-Fi idle auto-off | 300 s after last authenticated UDP command/file frame on battery (`CONFIG_CLIP_WIFI_IDLE_TIMEOUT_S=300`); 30 s below the battery floor; stays up on charger/VBUS |
+| Unattended sync window | 90 s after the last transfer (`CONFIG_CLIP_STA_WINDOW_S=90`) |
+| STA power save | 600 ms stay-awake after TX (`CONFIG_CLIP_STA_PS_TIMEOUT_MS=600`); `AT+WSTA=ps0` disables, range 0–10000 ms |
+| `AT+WSCAN` | 4–8 s scan (SDK timeout 30 s); `AT+WSTA=scan` similar active scan |
 | RTC start without a download | 5 s — the session is aborted |
 | Transfer, idle wait between files | 1–3 s |
 | UDP: wait for `FILE_ACK` | 2 s, up to 3 retries of `FILE_END` |
@@ -84,7 +93,8 @@ a client sees them, and the order of magnitude is what matters:
 | A setter (`AT+TIME=`, `AT+NAME=`, `AT+BRIGHTNESS=`, `AT+UDP=…`) | 0.1–0.2 s |
 | `AT+LIST` / `AT+LIST?<page>&<per_page>` / `AT+LIST=<id>` | 0.1–1.3 s (the card) |
 | `AT+STOP` | up to about 3 s (the audio thread flushes the last buffers) |
-| `AT+WIFI=on`, `AT+WSTA=<ssid>,<psk>` | up to 40 s |
+| `AT+WIFI=on` | up to 40 s |
+| `AT+WSTA=<ssid>,<psk>` / `AT+WSTA=on` | up to 58 s |
 | `AT+WSCAN` | 4–8 s (the radio is powered up for it and parked again) |
 | Anything sent into a running BLE download | as fast as otherwise (the transfer thread steps aside for the reply) |
 
@@ -101,9 +111,10 @@ taken for the answer to the next command unless the client keeps count.
 
 ### 9.3 Command queue
 
-The AT server keeps a queue of **10 commands** (`CONFIG_CLIP_AT_SERVER_QUEUE_SIZE`)
+The AT server keeps a queue of **6 commands** (`CONFIG_CLIP_AT_SERVER_QUEUE_SIZE=6`)
 and processes them one at a time. There is no rate limiter and no request id —
-which is why a client sends one command at a time.
+which is why a client sends one command at a time. A command of 0 or ≥256
+bytes is dropped before the parser; one carrying an embedded NUL is rejected.
 
 ### 9.4 Buffer Sizes
 
@@ -117,6 +128,16 @@ which is why a client sends one command at a time.
 
 ## 10. Security Considerations
 
+> **Hardened branch (`feat/wifi-sta-router-mode-secure`, based on official
+> v1.0.0 `8d85ac5`):** the command protocol stays official; the LAN security
+> model is ours — `AT+AUTH=<16hex>` binds the UDP `(IP, port)` peer, session
+> and sync tokens are separate, a minimal UDP command allowlist keeps
+> configuration/management/destructive commands on BLE/USB only, AP mode
+> needs no `AT+AUTH` but keeps the allowlist, credentials/tokens are redacted,
+> reset/new-bond paths erase STA/UDP credentials, and `AT+WSTA=clear` clears
+> the saved router. Full boundaries and the S5 on-device checklist:
+> [Wi-Fi — Hardened branch](../guide/wifi.md#hardened-branch-security-model-and-boundaries).
+
 ### 10.1 Authentication
 
 **Encryption (mandatory)**
@@ -125,8 +146,26 @@ which is why a client sends one command at a time.
   passkey display or numeric comparison; the device auto-confirms pairing)
 - Pairing is LE Secure Connections only — legacy pairing is disabled, so a
   central that does not support Secure Connections cannot pair
+- Pairing must negotiate bonding (`CONFIG_BT_BONDING_REQUIRED=y`); an
+  encrypted-but-unbonded connection is rejected (`AUTH_FAIL`)
 - Consequently pairing is unauthenticated — MITM protection is *not* provided
-  by the pairing process itself; physical proximity at pairing time is assumed
+  by the pairing process itself; physical proximity/contact at pairing time is
+  assumed. The first pairing takes ownership; on the debug image a new bond
+  overwrites the stored one (and triggers the owner handoff credential wipe).
+
+**LAN UDP authentication (hardened branch)**
+- Router (STA) mode requires `AT+AUTH=<16hex>` as the first datagram from the
+  exact `(IP, port)`; the token is the 16-hex STA session token returned by
+  `AT+WSTA=<ssid>,<psk>`/`AT+WSTA=on` or the persistent sync token returned
+  once by `AT+UDP=<ip>,<port>` (sync token accepted only from the configured
+  server IP). Wrong/missing/conflicting tokens are silently dropped. Tokens
+  are compared in constant time and wiped with volatile writes.
+- Access-point mode needs no `AT+AUTH` (official compatibility for phones on
+  the ClipAP); every station on it has the per-device AP password. Both modes
+  enforce the same UDP command allowlist (see the
+  [AT reference transport policy](at-commands.md#transport-policy-hardened-branch)).
+- The `0x40` announcement never carries a token. Tokens/PSKs/passwords are
+  never logged or echoed in SDK reprs, errors or CLI JSON output.
 
 ### 10.2 Encryption
 
@@ -135,13 +174,27 @@ which is why a client sends one command at a time.
 - Keys derived from pairing process
 - Bonded devices store keys for reconnection
 
+Wi-Fi UDP is **not** encrypted at the application layer: `AT+AUTH` and the
+allowlist authenticate and authorize commands/transfers on a trusted LAN, not
+the confidentiality of the datagrams.
+
 ### 10.3 Authorization
 
 **Single Bond Policy**
 - Device stores bond for one central device
 - A second phone cannot take over a bonded Clip on the production image
-  (`CONFIG_BT_KEYS_OVERWRITE_OLDEST=n`); the debug image overwrites the bond
-- AT+PAIR=reset clears bond manually (also formats the SD card for privacy, then reboots)
+  (`CONFIG_BT_KEYS_OVERWRITE_OLDEST=n`); a full key slot disconnects the
+  stranger with `AUTH_FAIL` without evicting the owner. The debug image
+  overwrites the bond for testing; a new bond triggers the persisted owner
+  handoff that wipes STA/UDP credentials and regenerates the AP password.
+- `AT+PAIR=reset` clears the bond and credentials, runs the SD step under the
+  explicit-confirmation media rules, verifies SN backups and reboots (reply is
+  pending-only). `AT+FACTORY=confirm` runs the same transaction. Both are
+  BLE/USB-only.
+- SMP GATT management requires link encryption and relies on the single bond
+  (Zephyr mcumgr has no application-level owner hook); active ATT MTU
+  exchange is restored, while optional GATT features stay off for the flash
+  budget (see the [Wi-Fi hardened branch](../guide/wifi.md#compatibility-boundaries-and-s4-disclosures)).
 
 ## 11. Command Sequences
 

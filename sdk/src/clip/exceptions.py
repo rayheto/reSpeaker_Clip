@@ -17,6 +17,14 @@ class CommandTimeoutError(ClipError):
     """The device did not send a command response before the deadline."""
 
 
+class UdpAuthError(ClipError):
+    """STA-mode UDP authentication (``AT+AUTH``) failed.
+
+    The token is missing, wrong, expired or rejected by the device. Messages
+    never include the token value.
+    """
+
+
 class ProtocolError(ClipError):
     """The peer sent a malformed command response or transfer frame."""
 

@@ -81,10 +81,14 @@ files acknowledged so far as its count. The SDK therefore counts what it
 verified itself: when the frame arrives before the last file the session
 lists, `download_session()` raises `TransferError` (`ended after 2 of 3
 files`) and the files that did arrive stay on the disk. `clip.sync --delete`
-and `clip.sync-server --delete` stand on that — a session is removed from the
-Clip only after every one of its files was received and CRC-checked, never
-after a partial pull. Resume it with another download: the device starts
-after the files it has already sent.
+stands on that — a session is removed from the Clip only after every one of
+its files was received and CRC-checked, never after a partial pull. On the
+hardened branch (`feat/wifi-sta-router-mode-secure`) `AT+DELETE` is
+BLE/USB-only: `LanSyncServer(delete_after=True)` is refused for the default
+UDP transport, `clip.sync-server --delete` exits with a clear message, and
+`clip.sync --transport udp --delete` raises before connecting (use
+`--transport ble --delete` to clean up). Resume it with another download: the
+device starts after the files it has already sent.
 
 ## Record-while-transferring
 

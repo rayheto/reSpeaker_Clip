@@ -26,7 +26,7 @@ AT+COMMAND=value
 | Settings | `MODE`, `AUTODEL`, `BRIGHTNESS`, `NAME`, `LOG`, `WIFICFG` |
 | Recording | `START`, `STOP`, `PAUSE`, `RESUME`, `MARK` |
 | Sessions | `LIST`, `MARKS`, `DOWNLOAD`, `CANCEL`, `DELETE`, `FORMAT`, `GC`, `PURGE` |
-| Wi-Fi | `WIFI`, `WSTA`, `WSCAN`, `UDP` |
+| Wi-Fi | `WIFI`, `WSTA`, `WSCAN`, `UDP`, `AUTH` (UDP-only; `WSTA`/`WSCAN`/`UDP`/`WIFI=on` are BLE/USB-only on the hardened branch) |
 | System | `POWEROFF`, `FACTORY`, `PAIR`, `REBOOT`, `DFU`, `SN` |
 | Interfaces | `USB` |
 

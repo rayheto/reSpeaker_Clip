@@ -123,7 +123,9 @@ python applications/clip/tests/tools/ble_terminal.py        # then type PING or 
 
 "A clean compile" is not "works on the device". Send the new command — its
 working form and its error forms — over **all three transports** and check
-that the answer is the same string byte for byte:
+that the answer is the same string byte for byte (on the hardened branch a
+new command is BLE/USB-only unless it is added to
+`at_cmd_udp_allowed()`; STA UDP also requires `AT+AUTH` first):
 
 | Transport | Tool | Preparation |
 |-----------|------|-------------|

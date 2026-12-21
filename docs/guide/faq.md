@@ -114,7 +114,14 @@ was doing: `AT+WSTA=diag` tells the next start why it restarted.
 - **Router mode (experimental in 1.0.0).** `AT+WSTA` needs the router's name and password first — check
   them with `AT+WSTA?`, prefer a 5 GHz network, and see [Wi-Fi](wifi.md).
   A WPA3-only network cannot be joined (WPA2 and mixed WPA2/WPA3 can);
-  `AT+WSCAN` marks the ones that cannot. Diagnostics: `AT+WSTA=diag`.
+  `AT+WSCAN` marks the ones that cannot. A 64-character PSK is refused; use
+  an 8–63 character passphrase. **On the hardened branch** `AT+WSTA` must be
+  sent over BLE/USB, and a LAN computer needs `AT+AUTH=<16hex>` (the token
+  returned by `AT+WSTA`) before UDP commands work; `AT+DELETE`/`AT+FORMAT`
+  are BLE/USB-only. Diagnostics: `AT+WSTA=diag`.
+- **A new SD card does not record.** On the hardened branch FATFS never
+  formats automatically: run `AT+FORMAT` once on a blank/exFAT/unformatted
+  card (see [Wi-Fi — Hardened branch](wifi.md#hardened-branch-security-model-and-boundaries)).
 
 ## The storage is full
 

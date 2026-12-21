@@ -447,6 +447,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--name", default="Clip", help="BLE name substring when scanning")
     parser.add_argument("--device-host", default="192.168.4.1", help="Clip Wi-Fi AP IP address")
     parser.add_argument("--device-port", type=int, default=8089, help="Clip Wi-Fi UDP port")
+    parser.add_argument("--token", help="16-hex AT+AUTH token for STA (router) mode")
     parser.add_argument("--recordings-dir", type=Path, default=Path("recordings"))
     return parser
 
@@ -462,7 +463,7 @@ def main() -> int:
     transport = (
         BleTransport(address=args.address, name=args.name)
         if args.transport == "ble"
-        else UdpTransport(host=args.device_host, port=args.device_port)
+        else UdpTransport(host=args.device_host, port=args.device_port, token=args.token)
     )
     service = WebService(ClipClient(transport), WebConfig(args.recordings_dir))
     try:

@@ -8,7 +8,14 @@ import struct
 import time
 from typing import Any
 
-from ..exceptions import CommandTimeoutError, ConnectionError, ProtocolError
+from ..exceptions import (
+    CommandTimeoutError,
+    ConnectionError,
+    ProtocolError,
+    UdpAuthError,
+)
+from ..policy import redact_at_command
+from ..validation import auth_token
 from ..protocol import (
     FRAME_AT_RESPONSE,
     FRAME_DATA,
@@ -47,20 +54,53 @@ class _UdpProtocol(asyncio.DatagramProtocol):
 
 
 class UdpTransport(BaseTransport):
-    """Transport for the Clip AP's UDP service (default `192.168.4.1:8089`)."""
+    """Transport for the Clip UDP service (AP `192.168.4.1:8089` or STA LAN IP).
 
-    def __init__(self, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> None:
+    In access-point mode no token is needed (official v1.0.0 behaviour).
+    In STA/router mode the hardened firmware requires ``AT+AUTH=<16hex>``
+    before it accepts any other datagram: pass the session or sync token as
+    ``token=`` and :meth:`connect` performs that handshake, retrying every
+    :attr:`AUTH_ATTEMPT_TIMEOUT_S` seconds (to ride out 802.11 power-save)
+    within about :attr:`AUTH_TOTAL_TIMEOUT_S` seconds. The token is never
+    included in ``repr`` or error messages.
+    """
+
+    # 1.5 s per attempt tolerates the 600 ms STA power-save DTIM window; the
+    # total ~5 s gives the bound-same-source retry time to succeed.
+    AUTH_ATTEMPT_TIMEOUT_S = 1.5
+    AUTH_TOTAL_TIMEOUT_S = 5.0
+
+    def __init__(
+        self,
+        host: str = DEFAULT_HOST,
+        port: int = DEFAULT_PORT,
+        *,
+        token: str | None = None,
+    ) -> None:
         super().__init__()
         if not isinstance(port, int) or not 1 <= port <= 65535:
             raise ValueError("port must be in range 1..65535")
         self.host = host
         self.port = port
+        self._token = None if token is None else auth_token(token, name="token")
         self._datagram_transport: asyncio.DatagramTransport | None = None
         self._responses: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
         self._command_lock = asyncio.Lock()
         self._connected = False
         self._desynchronized = False
         self._last_error: Exception | None = None
+
+    @property
+    def has_token(self) -> bool:
+        return self._token is not None
+
+    def __repr__(self) -> str:
+        return (
+            f"UdpTransport(host={self.host!r}, port={self.port!r}, "
+            f"has_token={self.has_token!r})"
+        )
+
+    __str__ = __repr__
 
     @property
     def is_connected(self) -> bool:
@@ -84,9 +124,53 @@ class UdpTransport(BaseTransport):
         self._desynchronized = False
         self._last_error = None
         self._drain_responses()
-        # The firmware learns the client address from every datagram.  A
-        # heartbeat makes command responses routable before the first AT command.
-        self._send_heartbeat()
+        try:
+            if self._token is not None:
+                await self._authenticate()
+            # The firmware learns the client address from every datagram. A
+            # heartbeat makes command responses routable before the first AT
+            # command in AP mode (STA is already bound by AT+AUTH above).
+            self._send_heartbeat()
+        except BaseException:
+            await self.disconnect()
+            raise
+
+    async def _authenticate(self) -> None:
+        """Send ``AT+AUTH=<token>`` until the device acknowledges or time out.
+
+        An invalid token, a conflicting binding or an unauthenticated source
+        is silently dropped by the firmware, so a wrong token surfaces as a
+        timeout. Retrying from the same socket is safe: the firmware treats
+        a well-formed AUTH from an already bound ``(IP, port)`` as an
+        idempotent retry. The error message never contains the token.
+        """
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + float(self.AUTH_TOTAL_TIMEOUT_S)
+        command = f"AT+AUTH={self._token}"
+        while True:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                break
+            timeout = min(float(self.AUTH_ATTEMPT_TIMEOUT_S), remaining)
+            self._drain_responses()
+            transport = self._datagram_transport
+            if transport is None:
+                raise ConnectionError("UDP transport is not connected")
+            transport.sendto(command.encode("utf-8"))
+            try:
+                response = await asyncio.wait_for(self._responses.get(), timeout=timeout)
+            except asyncio.TimeoutError:
+                continue
+            if not isinstance(response, dict):
+                raise ProtocolError("transport returned a non-object command response")
+            if response.get("ok") is True:
+                return
+            message = response.get("msg", "device rejected AT+AUTH")
+            raise UdpAuthError(f"UDP authentication rejected: {message}")
+        raise UdpAuthError(
+            "UDP authentication failed: no response to AT+AUTH "
+            "(missing, wrong or expired token; request a fresh token over BLE/USB)"
+        )
 
     async def disconnect(self) -> None:
         self._connected = False
@@ -112,7 +196,8 @@ class UdpTransport(BaseTransport):
                 return await asyncio.wait_for(self._responses.get(), timeout=timeout)
             except asyncio.TimeoutError as exc:
                 self._desynchronized = True
-                raise CommandTimeoutError(f"no response to {command}") from exc
+                safe_command = redact_at_command(command)
+                raise CommandTimeoutError(f"no response to {safe_command}") from exc
 
     def _on_datagram(self, data: bytes) -> None:
         if not data:

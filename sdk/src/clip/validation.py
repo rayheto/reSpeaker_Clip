@@ -95,9 +95,47 @@ def serial_number(value: str) -> str:
 
 
 def wifi_password(value: str) -> str:
-    """Return a WPA2 personal password (``""`` for an open network)."""
-    if not isinstance(value, str) or not (value == "" or 8 <= len(value.encode("utf-8")) <= 64):
-        raise ValueError("password must be empty for an open network or contain 8..64 bytes")
+    """Return a WPA2 personal passphrase the hardened firmware accepts.
+
+    Firmware contract (``wifi_sta_cfg_validate_psk``): empty for an open
+    network, or 8..63 printable ASCII characters without ``"`` or ``\\``.
+    A 64-character (raw hex) PSK is rejected by the firmware — the NCS
+    supplicant always quotes ``psk``, which wpa_supplicant refuses for a
+    64-character value — so it is refused here with a clear message and
+    never sent.
+    """
+    if not isinstance(value, str):
+        raise ValueError("password must be a string")
+    if value == "":
+        return value
+    if len(value) == 64:
+        if all(char in "0123456789abcdefABCDEF" for char in value):
+            raise ValueError(
+                "64-hex PSK is not supported by this firmware; use an 8-63 character passphrase"
+            )
+        raise ValueError("password must contain 8..63 printable ASCII characters")
+    if not 8 <= len(value) <= 63:
+        raise ValueError(
+            "password must be empty for an open network or contain 8..63 printable ASCII characters"
+        )
+    if any(ord(char) < 0x20 or ord(char) > 0x7E for char in value):
+        raise ValueError("password must contain printable ASCII characters only")
+    if '"' in value or "\\" in value:
+        raise ValueError('password cannot contain a double quote or backslash')
     if has_control_character(value):
         raise ValueError("password cannot contain control characters")
+    return value
+
+
+_AUTH_TOKEN_RE = re.compile(r"^[0-9A-Fa-f]{16}$")
+
+
+def auth_token(value: str, *, name: str = "token") -> str:
+    """Return a 16-character hex token the firmware issues/accepts.
+
+    Both ``AT+WSTA`` session tokens and ``AT+UDP`` sync tokens are 16 hex
+    characters. The error message never includes the rejected value.
+    """
+    if not isinstance(value, str) or not _AUTH_TOKEN_RE.fullmatch(value):
+        raise ValueError(f"{name} must be exactly 16 hex characters")
     return value

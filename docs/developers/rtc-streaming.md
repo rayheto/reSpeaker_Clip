@@ -55,7 +55,7 @@ packets to a log file and prints the statistics:
 
 ```sh
 clip.stream --transport ble --duration 10
-clip.stream --transport udp --host 192.168.199.242 --duration 10   # router (STA) or AP (192.168.4.1)
+clip.stream --transport udp --host 192.168.199.242 --duration 10   # router (STA): add --token <16hex>; AP (192.168.4.1): no token
 ```
 
 ## The minimal program
@@ -156,9 +156,12 @@ frames, 100 ms.
   for a file is refused while the stream runs, and vice versa.
 - **It works beside Wi-Fi in non-enhanced mode.** While Wi-Fi (AP or router)
   is active, stored SD recordings are refused, but `AT+START=rtc` succeeds
-  over UDP or BLE (with SpeexDSP bypassed). `AT+STOP` returns the device to
-  `WIFI_SYNC`; closing Wi-Fi while a UDP RTC stream runs stops the stream and
-  returns to `IDLE`.
+  over UDP or BLE (with SpeexDSP bypassed). **Hardened branch:** `AT+START=rtc`
+  is on the UDP allowlist; in STA mode the UDP socket must first send
+  `AT+AUTH=<token>` (pass `--token <16hex>` to `clip.stream`, or use
+  `UdpTransport(token=...)`; AP mode needs no token). `AT+STOP` returns the
+  device to `WIFI_SYNC`; closing Wi-Fi while a UDP RTC stream runs stops the
+  stream and returns to `IDLE`.
 - **It ends with a normal stop.** `AT+STOP` (or `clip.stop_recording()`), a
   transport disconnect, or the 5-second timeout ends the stream with
   `STREAM_END`.

@@ -22,6 +22,22 @@ Bluetooth LE, Wi-Fi or USB, and answers to one documented set of JSON **AT
 commands** on every transport — so whatever the app can do, a script of your
 own can do as well.
 
+> **Branch notice — Hardened & Authenticated Router Mode.**
+> This branch (`feat/wifi-sta-router-mode-secure`) is based on the official
+> **v1.0.0** release (`8d85ac5`) and is a **security-hardened edition of the
+> official Router Mode (Wi-Fi STA)**. The **command protocol is the official
+> one** (`AT+WSTA`, `AT+WSCAN`, `AT+UDP`, `AT+WIFI`, and the official SDK
+> method names/signatures). The **security model is ours**: `AT+AUTH=<16hex>`
+> binds the UDP peer `(IP, port)`, STA session tokens and persistent sync
+> tokens protect LAN commands and file transfers, a minimal UDP command
+> allowlist keeps configuration, management and destructive commands on
+> BLE/USB only, access-point mode needs no `AT+AUTH` but keeps the allowlist,
+> logs/errors redact credentials and tokens, `AT+PAIR=reset`,
+> `AT+FACTORY=confirm` and a new BLE bond erase STA/UDP credentials, and
+> `AT+WSTA=clear` clears the saved router without touching the SD card.
+> Details, compatibility differences and the S5 on-device checklist:
+> [`docs/guide/wifi.md`](docs/guide/wifi.md#hardened-branch-security-model-and-boundaries).
+
 [Documentation](https://seeed-studio.github.io/reSpeaker_Clip/) ·
 [Quick Start](https://seeed-studio.github.io/reSpeaker_Clip/product/quick-start) ·
 [AT Command Reference](https://seeed-studio.github.io/reSpeaker_Clip/protocol/at-commands) ·

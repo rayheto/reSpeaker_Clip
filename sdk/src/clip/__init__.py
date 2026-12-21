@@ -19,7 +19,9 @@ from .exceptions import (
     ProtocolError,
     TransferError,
     TransferTimeoutError,
+    UdpAuthError,
 )
+from .policy import UDP_ALLOWED_ARGUMENTS, UDP_ALLOWED_COMMANDS, redact_at_command
 from .models import (
     Battery,
     Bookmark,
@@ -90,6 +92,9 @@ __all__ = [
     "SyncServer",
     "TransferError",
     "TransferTimeoutError",
+    "UDP_ALLOWED_ARGUMENTS",
+    "UDP_ALLOWED_COMMANDS",
+    "UdpAuthError",
     "UdpTransport",
     "WifiHandoff",
     "WifiAccessPoint",
@@ -97,5 +102,6 @@ __all__ = [
     "WindowsBackend",
     "flash_serial",
     "handoff_to_wifi",
+    "redact_at_command",
     "select_host_wifi_backend",
 ]

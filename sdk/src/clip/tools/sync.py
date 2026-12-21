@@ -26,6 +26,11 @@ def build_parser() -> argparse.ArgumentParser:
 async def run(args: argparse.Namespace) -> int:
     if args.start_file and not args.session:
         raise ValueError("--start-file requires --session")
+    if args.delete and args.transport == "udp":
+        raise ValueError(
+            "--delete over UDP is refused by the hardened firmware (AT+DELETE is "
+            "BLE/USB-only); use --transport ble to clean up on the device"
+        )
     client = make_client(args)
     async with client:
         if args.status:

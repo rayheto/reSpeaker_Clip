@@ -59,6 +59,12 @@ table is in the
   returns to `WIFI_SYNC` while Wi-Fi remains up; `WIFI_OFF` during a UDP RTC
   stream stops the stream and returns to `IDLE`).
 - `PAUSE` only from `RECORDING`; `RESUME` only from `PAUSED`.
+- On the hardened branch (`feat/wifi-sta-router-mode-secure`): router-mode LAN
+  UDP commands/files require `AT+AUTH=<16hex>` first; the UDP allowlist keeps
+  stored `AT+START`, `AT+MARK` and `AT+DELETE`/`AT+FORMAT` etc. on BLE/USB,
+  while `AT+START=rtc`, `AT+STOP`, `AT+PAUSE`, `AT+RESUME`, `AT+WSTA=off` and
+  `AT+WIFI=off` are allowed over authenticated UDP (see the
+  [AT reference](at-commands.md#transport-policy-hardened-branch)).
 
 > A download does not change the state: there is no `TRANSMITTING` state in
 > practice and no paused transfer. An `OTA` upload reports its progress

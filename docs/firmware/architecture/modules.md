@@ -201,9 +201,10 @@ struct at_command {
 | NAME | SET, QUERY | Set/get custom BLE device name |
 | USB | SET, QUERY, EXEC | Enable/disable USB CDC+MSC, query status (default: off) |
 | LOG | SET, QUERY, EXEC | SD log backend level: off \| info \| debug |
-| WSTA | SET, QUERY, EXEC | Router mode: `AT+WSTA=<ssid>,<psk>`, on / off / scan / diag, status |
-| WSCAN | SET, QUERY, EXEC | Networks in range, to choose a router from a list: `AT+WSCAN` scans, `AT+WSCAN?<page>` reads a page |
-| UDP | SET, QUERY, EXEC | Sync server for phone-less LAN sync: `AT+UDP=<ip>,<port>`, `auto,<0\|1>` |
+| WSTA | SET, QUERY, EXEC | Router mode: `AT+WSTA=<ssid>,<psk>`, on / off / clear / scan / diag / `ps<ms>`, status (BLE/USB only except `off` on the hardened branch; replies add `auth_required`/`token`) |
+| WSCAN | SET, QUERY, EXEC | Networks in range, to choose a router from a list: `AT+WSCAN` scans, `AT+WSCAN?<page>` reads a page (BLE/USB only) |
+| UDP | SET, QUERY, EXEC | Sync server for phone-less LAN sync: `AT+UDP=<ip>,<port>` (issues one-time `sync_token`), `auto,<0\|1>`, `off`, `?` (`has_token`); BLE/USB only |
+| AUTH | SET | UDP-only `AT+AUTH=<16hex>`: binds the STA UDP peer `(IP, port)` to the session/sync token |
 | GC | EXEC | Remove empty session leftovers on demand |
 | PURGE | EXEC | Delete every recording on the card, synced or not |
 
@@ -395,7 +396,11 @@ posted in both cases.
 - Log directory: `/SD:/LOG/`
 - Log files: `log.000001` ... (prefix `log.`, 128KB per file, up to 20 files,
   circular overwrite)
-- Backend level is runtime-controlled by `AT+LOG=off|info` ([AT Server](#at-server-at_serverc-at_commandsc)).
+- Backend level is runtime-controlled by `AT+LOG=off|info|debug`
+  ([AT Server](#at-server-at_serverc-at_commandsc)). On the hardened branch
+  `CONFIG_LOG_RUNTIME_FILTERING=n`, all modules compile at `LOG_LEVEL_ERR` or
+  `LOG_LEVEL_NONE`, and only ten `LOG_ERR` call sites remain in the image;
+  `AT+LOG=info`/`debug` cannot emit compiled-out INFO/DBG records.
   `AT+LOG=debug` is **debug-image only**: production is compiled with
   `LOG_MAX_LEVEL=INF`, so DBG records do not exist and the command is rejected.
 - Boot default follows the build: `CLIP_LOG_FS_DEFAULT_ON` tracks
@@ -508,8 +513,11 @@ timeout; the device never sends a heartbeat itself.
 | — | config/wifi_sta_ssid | char[33] | "" | Router network (`AT+WSTA`) |
 | — | config/wifi_sta_psk | char[65] | "" | Router passphrase |
 | — | config/udp_host | char[16] | "" | Sync server address (`AT+UDP`) |
-| — | config/udp_port | uint16_t | 8089 | Sync server port |
+| — | config/udp_port | uint16_t | 8089 (0 after `AT+UDP=off`) | Sync server port |
 | — | config/wifi_auto | uint8_t | 0 | Unattended sync window (`AT+UDP=auto`) |
+| — | config/udp_sync_token | char[17] | "" | Persistent 16-hex sync token issued once by `AT+UDP=<ip>,<port>` |
+| — | config/reset_txn | struct clip_reset_txn (24 B) | none | Crash-recoverable reset transaction (OWNER/PAIR/FACTORY, phase, SD media identity) |
+| — | config/owner_reset | marker | none | Persisted owner-handoff gate (survives reboot; cleared after credential wipe) |
 | — | time/unix_timestamp | int64_t | — | Last synced time |
 | — | sn/value | string | "" | Factory serial number |
 

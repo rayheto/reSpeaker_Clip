@@ -20,9 +20,10 @@ from typing import Any
 from .client import ClipClient
 from .exceptions import ProtocolError
 from .models import DownloadResult
+from .policy import REDACTED
 from .protocol import decode_udp_event_frame
 from .transports.udp import DEFAULT_PORT, UdpTransport
-from .validation import ipv4_address
+from .validation import auth_token, ipv4_address
 
 _SAFE_DEVICE_ID = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 
@@ -107,8 +108,10 @@ class _ListenerProtocol(asyncio.DatagramProtocol):
         self.owner._handle_datagram(data, addr[0])
 
 
-def _default_client_factory(host: str, port: int) -> ClipClient:
-    return ClipClient(UdpTransport(host=host, port=port))
+def _default_client_factory(
+    host: str, port: int, *, token: str | None = None
+) -> ClipClient:
+    return ClipClient(UdpTransport(host=host, port=port, token=token))
 
 
 def _safe_dir_name(dev: str, source_ip: str) -> str:
@@ -139,6 +142,17 @@ class LanSyncServer:
     Each announcing device gets its own output subdirectory ``<output_dir>/<dev>/``.
     The firmware sends three staggered copies of each announcement; per-device
     locking and a short cooldown turn a burst into a single pull pass.
+
+    Hardened router mode authenticates LAN UDP commands: pass the persistent
+    sync token issued once by ``AT+UDP=<ip>,<port>`` as ``token=`` (default
+    for every device) or per device in ``device_tokens={dev_or_sn: token}``.
+    The default client factory sends ``AT+AUTH=<token>`` via ``UdpTransport``.
+    Access-point mode needs no token.
+
+    ``delete_after`` defaults to ``False`` and is refused for the default UDP
+    transport: the hardened firmware does not accept ``AT+DELETE`` over UDP
+    (use BLE/USB to clean up). A custom ``client_factory`` (for example a BLE
+    client) may still enable it.
     """
 
     def __init__(
@@ -153,6 +167,8 @@ class LanSyncServer:
         cooldown_seconds: float = 10.0,
         poll_interval: float = 0.0,
         session_timeout: float = 300.0,
+        token: str | None = None,
+        device_tokens: dict[str, str] | None = None,
         on_announcement: AnnouncementCallback | None = None,
         on_sync: SyncCallback | None = None,
         client_factory: ClientFactory = _default_client_factory,
@@ -165,6 +181,19 @@ class LanSyncServer:
             raise ValueError("poll_interval must be non-negative")
         if session_timeout <= 0:
             raise ValueError("session_timeout must be positive")
+        if token is not None:
+            token = auth_token(token, name="token")
+        validated_device_tokens: dict[str, str] = {}
+        for dev_id, value in (device_tokens or {}).items():
+            if not isinstance(dev_id, str) or not dev_id:
+                raise ValueError("device_tokens keys must be non-empty device ids or serial numbers")
+            validated_device_tokens[dev_id] = auth_token(value, name="device token")
+        if delete_after and client_factory is _default_client_factory:
+            raise ValueError(
+                "delete_after is not supported over the UDP transport: the hardened "
+                "firmware refuses AT+DELETE over UDP; clean up over BLE/USB or pass "
+                "a BLE client_factory"
+            )
         self.output_dir = Path(output_dir)
         self.bind = bind
         self.port = port
@@ -174,6 +203,8 @@ class LanSyncServer:
         self.cooldown_seconds = cooldown_seconds
         self.poll_interval = poll_interval
         self.session_timeout = session_timeout
+        self.token = token
+        self.device_tokens = dict(validated_device_tokens)
         self.on_announcement = on_announcement
         self.on_sync = on_sync
         self._client_factory = client_factory
@@ -183,9 +214,17 @@ class LanSyncServer:
         self._locks: dict[str, asyncio.Lock] = {}
         self._last_sync_at: dict[str, float] = {}
         self._known_devices: dict[str, tuple[str, int]] = {}
+        self._seen_sn: dict[str, str] = {}
         self._tasks: set[asyncio.Task[Any]] = set()
         self._poll_task: asyncio.Task[None] | None = None
         self._outcomes: asyncio.Queue[SyncOutcome] = asyncio.Queue()
+
+    def __repr__(self) -> str:
+        return (
+            f"LanSyncServer(port={self.port!r}, delete_after={self.delete_after!r}, "
+            f"token={REDACTED if self.token else None!r}, "
+            f"device_tokens={REDACTED if self.device_tokens else None!r})"
+        )
 
     @property
     def bound_port(self) -> int | None:
@@ -257,6 +296,14 @@ class LanSyncServer:
             return True
         return ann.dev in self.allowed_devices or (bool(ann.sn) and ann.sn in self.allowed_devices)
 
+    def _token_for(self, dev: str, sn: str | None = None) -> str | None:
+        """Resolve the sync token for one device (dev id, then SN, then default)."""
+        if dev in self.device_tokens:
+            return self.device_tokens[dev]
+        if sn and sn in self.device_tokens:
+            return self.device_tokens[sn]
+        return self.token
+
     def _handle_datagram(self, data: bytes, source_ip: str) -> None:
         try:
             payload = decode_udp_event_frame(data)
@@ -267,14 +314,24 @@ class LanSyncServer:
             return
         if ann.status == "off":
             self._known_devices.pop(ann.dev, None)
+            self._seen_sn.pop(ann.dev, None)
             if self.on_announcement is not None:
                 self._spawn(self._notify_announcement(ann))
             return
         target_ip = ann.target_ip
         self._known_devices[ann.dev] = (target_ip, ann.port)
+        self._seen_sn[ann.dev] = ann.sn
         if self.on_announcement is not None:
             self._spawn(self._notify_announcement(ann))
-        self._spawn(self._sync_if_due(ann.dev, target_ip, ann.port, ann.source_ip))
+        self._spawn(
+            self._sync_if_due(
+                ann.dev,
+                target_ip,
+                ann.port,
+                ann.source_ip,
+                token=self._token_for(ann.dev, ann.sn),
+            )
+        )
 
     def _spawn(self, coro: Awaitable[Any]) -> None:
         task = asyncio.create_task(coro)  # type: ignore[arg-type]
@@ -289,7 +346,12 @@ class LanSyncServer:
         while True:
             await asyncio.sleep(self.poll_interval)
             for dev, (ip, port) in list(self._known_devices.items()):
-                self._spawn(self._sync_if_due(dev, ip, port, ip, ignore_cooldown=True))
+                token = self._token_for(dev, self._seen_sn.get(dev))
+                self._spawn(
+                    self._sync_if_due(
+                        dev, ip, port, ip, ignore_cooldown=True, token=token
+                    )
+                )
 
     async def _sync_if_due(
         self,
@@ -298,6 +360,7 @@ class LanSyncServer:
         port: int,
         source_ip: str,
         *,
+        token: str | None = None,
         ignore_cooldown: bool = False,
     ) -> SyncOutcome | None:
         lock = self._locks.setdefault(dev, asyncio.Lock())
@@ -308,12 +371,19 @@ class LanSyncServer:
             last = self._last_sync_at.get(dev)
             if not ignore_cooldown and last is not None and (now - last) < self.cooldown_seconds:
                 return None
-            outcome = await self.sync_device(dev, ip, port, source_ip=source_ip)
+            outcome = await self.sync_device(
+                dev, ip, port, source_ip=source_ip, token=token
+            )
             self._last_sync_at[dev] = time.monotonic()
             await self._outcomes.put(outcome)
             if self.on_sync is not None:
                 await _maybe_await(self.on_sync(outcome))
             return outcome
+
+    def _build_client(self, ip: str, port: int, token: str | None) -> ClipClient:
+        if self._client_factory is _default_client_factory:
+            return ClipClient(UdpTransport(host=ip, port=port, token=token))
+        return self._client_factory(ip, port)
 
     async def sync_device(
         self,
@@ -322,6 +392,7 @@ class LanSyncServer:
         port: int = DEFAULT_PORT,
         *,
         source_ip: str | None = None,
+        token: str | None = None,
     ) -> SyncOutcome:
         """Connect to one Clip over UDP and pull all pending sessions."""
         dev_dir = self.output_dir / _safe_dir_name(dev, source_ip or ip)
@@ -331,9 +402,12 @@ class LanSyncServer:
         deleted: list[str] = []
         errors: list[str] = []
         closed_wifi = False
+        if token is None:
+            token = self._token_for(dev, self._seen_sn.get(dev))
 
         try:
-            async with self._client_factory(ip, port) as client:
+            client = self._build_client(ip, port, token)
+            async with client as client:
                 sessions = await client.list_all_sessions()
                 for item in sessions:
                     if not self.delete_after and _already_downloaded(dev_dir, item.id, item.files):
@@ -350,6 +424,12 @@ class LanSyncServer:
                         continue
                     pulled.append(result)
                     if self.delete_after:
+                        if self._client_factory is _default_client_factory:
+                            errors.append(
+                                f"delete {item.id}: AT+DELETE is not allowed over UDP "
+                                "(use BLE/USB to clean up)"
+                            )
+                            continue
                         try:
                             await client.delete_session(item.id, confirm=True)
                             deleted.append(item.id)

@@ -93,7 +93,7 @@ Installing the SDK registers these commands:
 | `clip.sync --transport udp --all --output recordings` | Downloads the newest, a selected, or all sessions; optional delete after success |
 | `clip.record --transport ble --mode enhanced --duration 60` | Starts and stops a recording, with optional periodic bookmarks |
 | `clip.stream --transport ble --duration 30` | [RTC live streaming](rtc-streaming.md) over BLE or Wi-Fi UDP (`--transport udp --host <ip>`): captures packets to a log |
-| `clip.sync-server --output recordings --delete --close-wifi` | LAN sync server (`LanSyncServer`): listens for `0x40` announcements and pulls sessions from every Clip that joins the router |
+| `clip.sync-server --output recordings --token <16hex> --close-wifi` | LAN sync server (`LanSyncServer`): listens for `0x40` announcements, authenticates with the sync token (`AT+AUTH`), and pulls sessions from every Clip that joins the router. `--delete` is refused over LAN UDP on this branch (`AT+DELETE` is BLE/USB-only); use `clip.sync --transport ble --delete` to clean up |
 | `clip.wifi --address AA:BB:CC:DD:EE:FF` | Bluetooth-to-Wi-Fi hand-off |
 | `clip.web --transport udp` | A local browser panel; needs the `web` extra |
 | `clip.dfu clip-1.0.0-production-signed.bin` | Flashes a signed image or `ota.zip` over the charging base USB cable through the bootloader's serial recovery (1200-baud trigger, upload, reset); `--ports`, `--list`, `--reset`, `--erase-settings --confirm`, `--erase-sd --confirm`; needs the `dfu` extra. See [Firmware Update](../guide/firmware-update.md#usb-serial-recovery) |
@@ -111,8 +111,8 @@ The same tools can be run from the source tree without installing:
 | Sessions and files | `list_sessions()`, `list_all_sessions()`, `session_details()`, `list_files()`, `list_bookmarks()`, `delete_session(id, confirm=True)`, `cleanup_storage(confirm=True)`, `purge_sessions(confirm=True)` |
 | Download | `start_download()`, `cancel_download()`, `download_session()` |
 | Wi-Fi and USB | `wifi()`, `start_wifi()`, `stop_wifi()`, `wifi_config()`, `set_wifi_config()`, `usb_enabled()`, `set_usb_enabled()` |
-| Router mode | `scan_networks()`, `router()`, `join_router(ssid, password)`, `rejoin_router()`, `leave_router()` |
-| Sync server | `sync_server()`, `set_sync_server(host, port)`, `set_unattended_sync(enabled)`, `clear_sync_server()`, plus `LanSyncServer` / `clip.sync-server` for unattended LAN pulls |
+| Router mode | `scan_networks()`, `router()`, `join_router(ssid, password)`, `rejoin_router()`, `leave_router()`, `ClipClient.connect_router_udp(router)` (sends `AT+AUTH` with the returned token) |
+| Sync server | `sync_server()`, `set_sync_server(host, port)` (returns the one-time sync `token`), `set_unattended_sync(enabled)`, `clear_sync_server()`, plus `LanSyncServer(token=..., device_tokens=...)` / `clip.sync-server --token <16hex>` for unattended LAN pulls |
 | Factory tooling | `device_identity()`, `write_serial_number(sn, mac=None)` |
 | Power and maintenance | `reboot()`, `enter_dfu()`, `power_off(confirm=True)`, `format_storage(confirm=True)`, `reset_pairing(confirm=True)`, `factory_reset(confirm=True)` |
 | Live stream | `start_rtc()`, `stream_rtc()`; the receiver and the playback buffer live in their own modules, `clip.stream.StreamReceiver` and `clip.jitter.JitterBuffer` — see [RTC live streaming](rtc-streaming.md) |
@@ -138,25 +138,46 @@ The complete reference, with every model and exception, lives with the SDK:
 - **The HTTP panel is local.** `clip.web` binds to `127.0.0.1` on purpose; it
   can record and delete sessions.
 - **Router mode is three calls — and experimental in 1.0.0**, like the sync
-  server below ([release notes](../release_notes/v1.0.0.md#experimental)). The Clip joins the user's router instead of
-  hosting an access point, so the phone or the computer keeps its internet
-  connection. List the networks in range, join one, and talk UDP to the
-  address the router leased:
+  server below ([release notes](../release_notes/v1.0.0.md#experimental)). **On
+  this hardened branch** (based on official v1.0.0 `8d85ac5`) the router LAN
+  UDP port requires `AT+AUTH=<16hex>`: the official method names and
+  signatures are unchanged, and `join_router()`/`rejoin_router()` return the
+  session `token` (redacted from reprs/errors/CLI output). The Clip joins the
+  user's router instead of hosting an access point, so the phone or the
+  computer keeps its internet connection. List the networks in range, join
+  one, and connect UDP with the returned address and token:
 
   ```python
-  networks = await clip.scan_networks()          # strongest first
+  networks = await clip.scan_networks()          # strongest first (BLE/USB only)
   router = await clip.join_router(networks[0].ssid, "the password")
-  async with ClipClient(UdpTransport(host=router.host, port=router.port)) as lan:
+  lan = await ClipClient.connect_router_udp(router)   # carries ip/port/token, sends AT+AUTH
+  async with lan:
       print(await lan.status())
   await clip.leave_router()                      # the network stays saved
   ```
 
+  `UdpTransport(host=router.host, port=router.port, token=router.token)` is
+  the explicit form; without a token AP mode keeps the official behaviour.
+  A 64-hex PSK is refused locally (passphrase 8–63 printable ASCII or empty);
+  the firmware budget for join is 58 s (SDK timeout 60 s).
   `WifiNetwork.joinable` says whether the firmware can join a network (open
   and WPA2-personal; WPA3-only, WEP and enterprise are listed but cannot be
   joined), `needs_password` whether to ask for one. A scan is refused while
   the device's Wi-Fi is up, a recording runs or the battery is low.
 - **Unattended LAN sync is built in.** Configure the device with
-  `set_sync_server(host, port)` and `set_unattended_sync(True)`, and run
-  `clip.sync-server` (or embed `LanSyncServer`) on a host on the same LAN.
-  `auto_delete_days()` works (`AT+AUTODEL` is accepted again), but the
-  firmware only stores that policy; nothing is deleted automatically.
+  `set_sync_server(host, port)` (its reply carries the persistent sync
+  `token` once — `sync_token = result.token`) and
+  `set_unattended_sync(True)`, then run
+  `clip.sync-server --token <16hex>` (or embed
+  `LanSyncServer(token=..., device_tokens={...})`) on a host on the same LAN.
+  The server authenticates with `AT+AUTH`; `--delete` is refused over UDP
+  (clean up over BLE/USB). `auto_delete_days()` works (`AT+AUTODEL` is
+  accepted again), but the firmware only stores that policy; nothing is
+  deleted automatically.
+- **Hardened branch boundaries.** `AT+PAIR=reset`/`AT+FACTORY=confirm` reply
+  `pending` and run in the background (the SDK does not claim completion);
+  `AT+DELETE`/`AT+FORMAT`/`AT+PURGE`/`AT+GC`, `AT+WSTA` configuration and
+  `AT+UDP` are BLE/USB-only; FATFS never auto-formats (a blank/exFAT card
+  needs explicit `AT+FORMAT`); `last_error` is currently always empty
+  (`AT+LOG` also emits only ten compile-time ERR records). Full disclosures:
+  [Wi-Fi — Hardened branch](../guide/wifi.md#hardened-branch-security-model-and-boundaries).

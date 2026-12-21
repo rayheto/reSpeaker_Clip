@@ -13,15 +13,18 @@ ID). If a command times out, the transport is desynchronized until you
 disconnect and reconnect — see [troubleshooting.md](troubleshooting.md).
 
 All firmware errors surface as `clip.exceptions.CommandError`; timeouts
-as `CommandTimeoutError`; transfer failures as `TransferError` /
-`TransferTimeoutError` (base class `ClipError`).
+as `CommandTimeoutError`; failed `AT+AUTH` handshakes as `UdpAuthError`;
+transfer failures as `TransferError` / `TransferTimeoutError` (base class
+`ClipError`). Exception messages, `CommandError.command` (for
+`WSTA`/`WIFI`/`AUTH`/`UDP`), model `repr`s and CLI JSON output redact
+tokens, PSKs and passwords.
 
 ## Transports
 
 | Transport | Constructor | Notes |
 |-----------|-------------|-------|
 | `BleTransport` | `(address=None, *, name="Clip", connect_timeout=15.0)` | `bleak` via the `ble` extra. Scans by name substring when no address given. GATT notifications; link-layer reliability. |
-| `UdpTransport` | `(host="192.168.4.1", port=8089)` | Standard library only. Per-file CRC32 verified before `FILE_ACK`; failed files are NACKed for retransmission. |
+| `UdpTransport` | `(host="192.168.4.1", port=8089, *, token=None)` | Standard library only. Per-file CRC32 verified before `FILE_ACK`; failed files are NACKed for retransmission. With `token=` (16 hex), `connect()` sends `AT+AUTH=<token>` (1.5 s attempt timeout, ~5 s total, bound-same-source retry) and raises `UdpAuthError` without echoing the token on failure. Without `token` it keeps AP-mode behaviour (heartbeat only, no `AT+AUTH`). `repr()` shows `has_token` only. |
 
 ## Device status & info
 
@@ -101,28 +104,36 @@ Semantics (`*.part` files, CRC32, resume via `start_file`):
 | `await clip.set_wifi_config(channel, country)` | `(channel, country)` — applied on the **next** WiFi start | `AT+WIFICFG=<ch>:<CC>` |
 | `await clip.usb_enabled()` / `set_usb_enabled(enabled)` | `bool` | `AT+USB` |
 
-Router mode: the Clip joins the user's router instead of hosting an access point.
+Router mode (hardened branch): the Clip joins the user's router instead of
+hosting an access point. The LAN UDP port requires `AT+AUTH=<16hex>`; the
+`RouterConnection` carries the session token returned by `join_router()` /
+`rejoin_router()` and hides it from `repr()`.
 
 | Method | Returns | Command |
 |--------|---------|---------|
-| `await clip.scan_networks()` | `tuple[WifiNetwork, ...]` — strongest first; every page is read. `rescan=False` reads the last scan at once | `AT+WSCAN`, `AT+WSCAN?<page>` |
-| `await clip.router()` | `RouterConnection` — running, ssid, host, port | `AT+WSTA?` |
-| `await clip.join_router(ssid, password)` | `RouterConnection` with the leased address (30 s timeout on the scan, 60 s on a join) | `AT+WSTA=<ssid>,<psk>` |
-| `await clip.rejoin_router()` | `RouterConnection` | `AT+WSTA=on` |
-| `await clip.leave_router()` | — (the network stays saved) | `AT+WSTA=off` |
+| `await clip.scan_networks()` | `tuple[WifiNetwork, ...]` — strongest first; every page is read. `rescan=False` reads the last scan at once (BLE/USB only) | `AT+WSCAN`, `AT+WSCAN?<page>` |
+| `await clip.router()` | `RouterConnection` — running, ssid, host, port, `auth_required` (inferred from mode when the query omits it), `token=None` (query never returns it) | `AT+WSTA?` |
+| `await clip.join_router(ssid, password)` | `RouterConnection` with the leased address, `auth_required=True` and the 16-hex `token` (60 s timeout; firmware budget 58 s). 64-hex PSKs raise `ValueError` before sending | `AT+WSTA=<ssid>,<psk>` |
+| `await clip.rejoin_router()` | `RouterConnection` — current or rotated `token` (idempotent when already connected) | `AT+WSTA=on` |
+| `await clip.leave_router()` | — (the network stays saved; session token cleared; over UDP reply means accepted) | `AT+WSTA=off` |
+| `await ClipClient.connect_router_udp(router)` | connected `ClipClient` on `UdpTransport(host, port, token=router.token)`; raises `UdpAuthError` if `auth_required` and no token, `ConnectionError` if no address | — |
 
-Phone-less sync: a server on the LAN pulls, no phone involved.
+Phone-less sync: a server on the LAN pulls, no phone involved. `AT+UDP` is
+BLE/USB-only on this branch.
 
 | Method | Returns | Command |
 |--------|---------|---------|
-| `await clip.sync_server()` | `SyncServer` — host (`None` = none), port, auto, window_seconds | `AT+UDP?` |
-| `await clip.set_sync_server(host, port=8089)` | `SyncServer` — the device announces itself to that server whenever its Wi-Fi comes up | `AT+UDP=<ip>,<port>` |
+| `await clip.sync_server()` | `SyncServer` — host (`None` = none), port, auto, window_seconds, `has_token`; `token` is `None` (query never returns it) | `AT+UDP?` |
+| `await clip.set_sync_server(host, port=8089)` | `SyncServer` — the device announces itself to that server whenever its Wi-Fi comes up; **`token` is the persistent 16-hex sync token returned once** (`has_token=True`) | `AT+UDP=<ip>,<port>` |
 | `await clip.set_unattended_sync(enabled)` | `SyncServer` — on, the device joins its saved router by itself after a recording | `AT+UDP=auto,<0\|1>` |
-| `await clip.clear_sync_server()` | `SyncServer` — forgets the server, unattended sync off | `AT+UDP=off` |
+| `await clip.clear_sync_server()` | `SyncServer` — forgets the server (`host=None`, `port=0`, `auto=False`, `has_token=False`), unattended sync off | `AT+UDP=off` |
 
-The server side is a plain `UdpTransport` pointed at the device once the
-announcement has arrived; [wifi.md](wifi.md#phone-less-sync-a-server-on-the-lan)
-has the flow.
+Server side: `LanSyncServer(..., token=<sync_token>, device_tokens={dev_or_sn: token})`
+injects the token into `UdpTransport`, which performs `AT+AUTH`. Its
+`delete_after` defaults to `False`; passing `delete_after=True` with the
+default UDP transport raises `ValueError` because the firmware refuses
+`AT+DELETE` over UDP (use BLE/USB to clean up). The plain `UdpTransport`
+flow is in [wifi.md](wifi.md#phone-less-sync-a-server-on-the-lan).
 
 ## Power & maintenance (confirm-gated)
 
@@ -138,7 +149,13 @@ await clip.factory_reset(confirm=True)             # AT+FACTORY=confirm — sett
 ```
 
 Every destructive call raises `ValueError` unless `confirm=True` is
-passed explicitly.
+passed explicitly. `reset_pairing(confirm=True)` and `factory_reset(confirm=True)`
+return `None` when the device accepts the command: the hardened firmware
+replies `pending` and clears credentials/SD/bonds in a background transaction
+before rebooting, so return does not mean the reset has completed.
+`AT+PAIR=reset`, `AT+FACTORY=confirm`, `AT+DELETE`, `AT+FORMAT`, `AT+PURGE`,
+`AT+GC`, `AT+WSTA` configuration forms and `AT+UDP` are BLE/USB-only on this
+branch; over LAN UDP the firmware answers `Not allowed over UDP`.
 
 ## Data models (`clip.models`)
 
@@ -371,14 +388,15 @@ playing audio.
 
 ```sh
 clip-sdk --transport ble --address AA:BB:CC:DD:EE:FF status
-clip-sdk --transport udp --host 192.168.4.1 sessions
+clip-sdk --transport udp --host 192.168.4.1 sessions              # AP: no token
+clip-sdk --transport udp --host 192.168.1.23 --token <16hex> status  # STA/router: AT+AUTH
 clip-sdk --transport udp download 20260716022113 recordings
-clip.terminal --transport udp
-clip.sync --transport udp --all --output recordings
+clip.terminal --transport udp --host 192.168.1.23 --token <16hex>
+clip.sync --transport udp --host 192.168.1.23 --token <16hex> --all --output recordings
 clip.record --transport ble --duration 60
 clip.stream --transport ble --duration 30
-clip.stream --transport udp --host 192.168.199.242 --duration 30
-clip.sync-server --output recordings --delete --close-wifi
+clip.stream --transport udp --host 192.168.199.242 --token <16hex> --duration 30
+clip.sync-server --output recordings --token <16hex> --close-wifi
 clip.web --transport udp
 ```
 

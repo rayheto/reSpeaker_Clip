@@ -49,9 +49,29 @@ commands or response shapes.
 - Runtime commands for bitrate, codec complexity, AGC, noise suppression, and
   dereverb do not exist. Audio mode is `normal` or `enhanced`.
 - `AT+PAIR=reset` acknowledges first, then erases SD and reboots. Do not make a
-  client wait for the erase before receiving the response.
+  client wait for the erase before receiving the response. On the hardened
+  branch it replies pending (`{"rebooting":true,"sd_erase":"pending"}`),
+  `AT+FACTORY=confirm` replies `pending:true`, and the reset runs as a
+  persisted transaction; SD formatting is authorized only for the confirming
+  boot (reboot parks as `MISMATCH`; `sd_no_card=true` is not an erase).
 - `AT+WIFI=on` returns AP credentials; UDP uses port `8089`. A host may use BLE
   for control then switch file transfer to UDP.
+- Hardened branch transport contract: BLE/USB accept every command except
+  `AT+AUTH` (UDP-only). In router (STA) mode the LAN UDP port requires
+  `AT+AUTH=<16hex>` as the first datagram from the exact `(IP, port)` (STA
+  session token from `AT+WSTA=<ssid>,<psk>`/`AT+WSTA=on`, or persistent sync
+  token from `AT+UDP=<ip>,<port>` accepted only from the configured server
+  IP); AP mode needs no AUTH but keeps the UDP allowlist. UDP accepts only
+  `AUTH`, `LIST`, `MARKS`, `DOWNLOAD`, `CANCEL`, `GSTAT`, `BATT`, `STORAGE`,
+  `DEVICE`, `VERSION`, `STOP`, `PAUSE`, `RESUME`, `WIFI=off`, `WSTA=off`,
+  `START=rtc`; everything else answers `Not allowed over UDP`. `AT+WSTA=clear`
+  clears STA credentials without touching SD; `AT+WSTA?`/`AT+UDP?` never
+  return tokens/PSKs; 64-hex PSKs are refused. FATFS never auto-formats
+  (`CONFIG_FS_FATFS_MOUNT_MKFS=n`; blank/exFAT card needs explicit
+  `AT+FORMAT`). `AT+LOG=info|debug` emits only the ten compile-time ERR
+  records; `wifi_get_last_error()` is `""`. Optional GATT 4 items remain off
+  for flash; mcumgr 3 compatibility items are restored. See
+  `docs/guide/wifi.md#hardened-branch-security-model-and-boundaries`.
 
 ## Build and flash
 

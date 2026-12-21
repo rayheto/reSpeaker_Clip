@@ -73,8 +73,12 @@ west build --build-dir build-clip-prod --board clip/nrf5340/cpuapp applications/
   -- -DSNIPPET_ROOT=$(pwd)/applications/clip -DSNIPPET=production
 ```
 
-The default (no-snippet) build is the **debug** image: UART console on, FS log
-to `/SD:/LOG` at INF level.
+The default (no-snippet) build is the **debug** image: UART console on, FS
+log backend activated at boot. On the hardened branch
+(`feat/wifi-sta-router-mode-secure`) all modules are compiled at
+`LOG_LEVEL_ERR`/`LOG_LEVEL_NONE` with `CONFIG_LOG_RUNTIME_FILTERING=n`: the
+FS log can only receive the ten compiled `LOG_ERR` sites (no INF/DBG records);
+see [Wi-Fi — Hardened branch](../guide/wifi.md#hardened-branch-security-model-and-boundaries).
 
 ## Regulator map
 

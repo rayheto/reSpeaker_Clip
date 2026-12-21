@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Literal
 
+from .policy import REDACTED, router_auth_required
+
 
 def _data(response: dict[str, Any]) -> dict[str, Any]:
     value = response.get("data", {})
@@ -158,6 +160,16 @@ class WifiAccessPoint:
             connected=_bool_or_none(data.get("connected")),
         )
 
+    def __repr__(self) -> str:
+        password = REDACTED if self.password else None
+        return (
+            "WifiAccessPoint("
+            f"running={self.running!r}, ssid={self.ssid!r}, password={password!r}, "
+            f"host={self.host!r}, port={self.port!r}, connected={self.connected!r})"
+        )
+
+    __str__ = __repr__
+
 
 @dataclass(frozen=True)
 class WifiNetwork:
@@ -195,22 +207,43 @@ class WifiNetwork:
 
 @dataclass(frozen=True)
 class RouterConnection:
-    """The router session (AT+WSTA): the Clip is a station on a LAN."""
+    """The router session (AT+WSTA): the Clip is a station on a LAN.
+
+    ``auth_required`` is true for a STA session on the hardened branch: the
+    LAN UDP port then requires ``AT+AUTH=<token>``. ``token`` is the 16-hex
+    session token returned once by ``AT+WSTA=<ssid>,<psk>`` / ``AT+WSTA=on``
+    (never by ``AT+WSTA?``); it is excluded from ``repr()``.
+    """
 
     running: bool
     ssid: str | None = None
     host: str | None = None
     port: int | None = None
+    token: str | None = None
+    auth_required: bool = False
 
     @classmethod
     def from_response(cls, response: dict[str, Any]) -> "RouterConnection":
         data = _data(response)
+        token = _str_or_none(data.get("token")) or None
         return cls(
             running=bool(data.get("running", data.get("mode") == "sta")),
             ssid=_str_or_none(data.get("ssid")),
             host=_str_or_none(data.get("ip")),
             port=_int_or_none(data.get("port")),
+            token=token,
+            auth_required=router_auth_required(data),
         )
+
+    def __repr__(self) -> str:
+        token = REDACTED if self.token else None
+        return (
+            "RouterConnection("
+            f"running={self.running!r}, ssid={self.ssid!r}, host={self.host!r}, "
+            f"port={self.port!r}, token={token!r}, auth_required={self.auth_required!r})"
+        )
+
+    __str__ = __repr__
 
 
 @dataclass(frozen=True)
@@ -227,16 +260,38 @@ class SyncServer:
     port: int
     auto: bool
     window_seconds: int
+    token: str | None = None
+    has_token: bool = False
 
     @classmethod
     def from_response(cls, response: dict[str, Any]) -> "SyncServer":
         data = _data(response)
+        token = _str_or_none(data.get("token")) or None
+        raw_has_token = data.get("has_token")
+        has_token = (
+            raw_has_token
+            if isinstance(raw_has_token, bool)
+            else token is not None
+        )
         return cls(
             host=_str_or_none(data.get("host")) or None,
             port=int(data.get("port", 0)),
             auto=bool(data.get("auto", False)),
             window_seconds=int(data.get("window_s", 0)),
+            token=token,
+            has_token=has_token or token is not None,
         )
+
+    def __repr__(self) -> str:
+        token = REDACTED if self.token else None
+        return (
+            "SyncServer("
+            f"host={self.host!r}, port={self.port!r}, auto={self.auto!r}, "
+            f"window_seconds={self.window_seconds!r}, token={token!r}, "
+            f"has_token={self.has_token!r})"
+        )
+
+    __str__ = __repr__
 
 
 @dataclass(frozen=True)
