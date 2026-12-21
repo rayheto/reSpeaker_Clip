@@ -172,6 +172,14 @@ int transport_udp_send_stream_end(uint8_t reason);
 int transport_udp_send_response(const uint8_t *data, uint16_t len);
 
 /**
+ * @brief Send an AT_RESP frame to an explicit captured UDP source
+ *
+ * Source IP/port are in network byte order as stored in struct sockaddr_in.
+ */
+int transport_udp_send_response_to(uint32_t ip_net, uint16_t port_net,
+                                   const uint8_t *data, uint16_t len);
+
+/**
  * @brief Check if UDP transport is active
  */
 bool transport_udp_is_active(void);
@@ -185,6 +193,28 @@ void transport_udp_update_active(bool active);
  * @brief Update client address for responses (called from wifi_udp)
  */
 void transport_udp_update_client_addr(const struct sockaddr *addr, socklen_t len);
+
+/**
+ * @brief Revoke the bound UDP client address/authorization
+ */
+void transport_udp_clear_client(void);
+
+/**
+ * @brief Publish the UDP server socket fd for sends (single-owner lifecycle)
+ *
+ * @return 0 on success; -EBUSY while a previous fd is active/closing
+ */
+int transport_udp_socket_publish(int fd);
+
+/**
+ * @brief Begin closing the published server socket (deferred if in use)
+ */
+void transport_udp_socket_begin_close(void);
+
+/**
+ * @brief True once the real close completed and no sender references the fd
+ */
+bool transport_udp_socket_closed(void);
 
 /* Send an unsolicited JSON event (UDP_FRAME_EVENT + JSON) to an explicit
  * address: the sync-server announcement. It goes out without re-pointing
@@ -208,6 +238,20 @@ int transport_udp_send_event_to(const struct sockaddr *addr, socklen_t alen,
  */
 void transport_udp_notify_file_ack(uint8_t result, const uint8_t *bitmap,
 				   uint16_t bitmap_len, uint16_t total_seqs);
+
+/* Consume a FILE_ACK only when a matching file transfer is waiting for it:
+ * the window must be open, the capture peer (IP/port) must match, and the
+ * transfer generation must still be the one that opened the window.
+ * Returns false (and touches nothing) for any mismatched/stale ACK. */
+bool transport_udp_accept_file_ack(uint32_t peer_ip, uint16_t peer_port,
+				   uint8_t result, const uint8_t *bitmap,
+				   uint16_t bitmap_len, uint16_t total_seqs);
+
+/* Bind a new outbound stream (file transfer / RTC) to its own immutable
+ * destination + socket/client generations. Old streams fail closed with
+ * -ESTALE after a client/socket change and can never borrow a new target. */
+int transport_udp_bind_stream(uint32_t stream_gen, uint32_t *bind_gen_out);
+void transport_udp_unbind_stream(void);
 
 /**
  * @brief Get UDP transport pointer for registration

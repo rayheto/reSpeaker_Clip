@@ -9,7 +9,7 @@
 #include <string.h>
 #include "transport.h"
 
-LOG_MODULE_REGISTER(transport, LOG_LEVEL_WRN); /* chatty plumbing logs */
+LOG_MODULE_REGISTER(transport, LOG_LEVEL_NONE);
 
 /* Transport registry */
 static struct transport *transports[TRANSPORT_TYPE_MAX];

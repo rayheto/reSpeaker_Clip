@@ -439,6 +439,16 @@ int storage_session_has_audio(const char *session_id);
  */
 int storage_format_card(void);
 
+/**
+ * @brief Probe the SD slot and fingerprint the card currently present
+ *
+ * @param present_out true when a card is mounted/readable
+ * @param fp_out sector-0 CRC32 fingerprint (0 when absent)
+ * @return 0 on a successful probe (present or proven absent), negative on
+ *         timeout/EIO/read error (which must NOT be treated as "no card")
+ */
+int storage_probe_media(bool *present_out, uint32_t *fp_out);
+
 /* Bookmark support */
 /**
  * @brief Bookmark entry

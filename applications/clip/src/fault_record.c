@@ -62,8 +62,7 @@ void k_sys_fatal_error_handler(unsigned int reason, const struct arch_esf *esf)
 	/* Record first, with what fits the byte; the rest goes to the log. */
 	NRF_POWER->GPREGRET[1] = FAULT_CODE_FATAL | (reason & 0x3f);
 	LOG_PANIC();
-	LOG_ERR("fatal error %u in thread %s pc %08lx, rebooting", reason, name ? name : "?",
-		esf ? (unsigned long)esf->basic.pc : 0);
+	(void)0;
 	sys_arch_reboot(0);
 	CODE_UNREACHABLE;
 }

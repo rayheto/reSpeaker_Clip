@@ -17,4 +17,8 @@
  */
 int at_commands_register(void);
 
+/* Boot: resume a persisted PAIR/FACTORY reset transaction (idempotent,
+ * fail-closed gate stays active until the worker finishes). */
+void at_commands_reset_resume(void);
+
 #endif /* CLIP_AT_COMMANDS_H */

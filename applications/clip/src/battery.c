@@ -21,6 +21,7 @@
 #include <string.h>
 
 #include "battery.h"
+#include "battery_wifi_load.h"
 #include "clip.h"
 #include "clip_event.h"
 #include "display.h"
@@ -29,7 +30,7 @@
 #include "wifi.h"
 #include "audio.h"
 
-LOG_MODULE_REGISTER(battery, LOG_LEVEL_INF); /* flash budget (SN page, see linker/sn_reserve.ld): DBG is compiled for audio/wifi only */
+LOG_MODULE_REGISTER(battery, LOG_LEVEL_ERR); /* ERR floor restored */
 
 /* Charger status bitmasks (BCHGCHARGESTATUS register) */
 #define CHG_STATUS_COMPLETE_MASK BIT(1)
@@ -524,20 +525,27 @@ static bool poll_vbus_status(void)
  * from CLIP_BATTERY_WIFI_*_LOAD_MA against (total_battery - |IBAT|). */
 static float wifi_load_estimate_a(void)
 {
-	if (!IS_ENABLED(CONFIG_CLIP_BATTERY_WIFI_LOAD_COMPENSATION)) {
-		return 0.0f;
-	}
+	/* The five-state table expressed through the pure-C helper shared with
+	 * the host tests: OFF / AP / STA_CONNECTING / STA_CONNECTED / TRANSFER.
+	 * wifi_sta_is_active() covers the whole STA lifecycle (queued,
+	 * connecting, associated, reconnecting, stopping), so the radio load
+	 * during STA association is billed too — official 1.0 only billed a
+	 * running AP (ap_running is false while associating). */
+	const struct battery_wifi_load_config cfg = {
+		.compensation_enabled = IS_ENABLED(CONFIG_CLIP_BATTERY_WIFI_LOAD_COMPENSATION),
+		.ap_idle_ma = CONFIG_CLIP_BATTERY_WIFI_AP_LOAD_MA,
+		.tx_ma = CONFIG_CLIP_BATTERY_WIFI_TX_LOAD_MA,
+		.sta_idle_ma = CONFIG_CLIP_BATTERY_WIFI_STA_LOAD_MA,
+	};
+	const struct battery_wifi_load_inputs in = {
+		/* wifi_ap_is_running() means "a WiFi session is serving" for both
+		 * modes; only a real AP session uses the AP tier. */
+		.ap_running = wifi_ap_is_running() && !wifi_is_sta_mode(),
+		.sta_active = wifi_sta_is_active(),
+		.transfer_active = transfer_is_active(),
+	};
 
-	/* Two calibrated tiers — both are REAL current the PMIC IBAT cannot
-	 * see (nRF7002 is fed from VBAT upstream of the sense resistor), so
-	 * both must be billed while the AP is up:
-	 * AP idle (beaconing/standby) and active UDP transfer. */
-	int ma = 0;
-	if (wifi_ap_is_running()) {
-		ma = transfer_is_active() ? CONFIG_CLIP_BATTERY_WIFI_TX_LOAD_MA
-					  : CONFIG_CLIP_BATTERY_WIFI_AP_LOAD_MA;
-	}
-	return (float)ma / 1000.0f;
+	return (float)battery_wifi_load_ma(&cfg, &in) / 1000.0f;
 }
 
 /* Piecewise-linear voltage-to-SoC estimate for the HSZ 362123 Li-Po.
@@ -609,7 +617,7 @@ static void read_and_update_locked(void)
 				LOG_WRN("charge off: temp %dC>=%dC (hot)",
 					(int)temp, (int)CHARGE_STOP_TEMP_C);
 			} else {
-				LOG_ERR("Charge disable failed (temp %dC)", (int)temp);
+				(void)0;
 			}
 		} else if (temp < CHARGE_RESUME_TEMP_C && thermal_charge_disabled) {
 			/* non-zero -> ERR_CLR + EN_SET; chip uses DTS current (220mA) */

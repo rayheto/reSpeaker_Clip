@@ -54,6 +54,21 @@ int rtc_stream_session_begin(const char *session_id, int transport_type);
  */
 int rtc_stream_transport_type(void);
 
+/* Monotonic RTC session generation (used to tag STOP events so a late
+ * timeout/disconnect STOP cannot stop a newer recording). */
+uint32_t rtc_stream_generation(void);
+
+/**
+ * @brief Bind the expected UDP source of the RTC session being started
+ *
+ * Set by AT+START=RTC before the START event; the first AT+DOWNLOAD must
+ * come from this exact (ip, port), and a retry from the same source is
+ * idempotent. Cleared on session end or start failure.
+ */
+void rtc_stream_set_udp_source(uint32_t ip, uint16_t port);
+void rtc_stream_clear_udp_source(void);
+bool rtc_stream_udp_source_ok(uint32_t ip, uint16_t port);
+
 /**
  * @brief End the RTC session and release all state
  *

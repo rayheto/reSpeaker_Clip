@@ -12,6 +12,7 @@
 #include <zephyr/drivers/gpio.h>
 #include <zephyr/pm/device.h>
 #include <zephyr/settings/settings.h>
+#include <zephyr/sys/crc.h>
 #include <ff.h>
 #include <zephyr/logging/log.h>
 #include <string.h>
@@ -22,18 +23,28 @@
 #include "storage.h"
 #include "transfer.h"
 #include "audio.h"
+#include "storage_probe_policy.h"
 
-LOG_MODULE_REGISTER(storage, LOG_LEVEL_INF); /* flash budget: DBG kept for audio/wifi only (SN page budget) */
+LOG_MODULE_REGISTER(storage, LOG_LEVEL_ERR); /* ERR floor restored */
 
 BUILD_ASSERT(IS_ENABLED(CONFIG_FS_FATFS_REENTRANT),
              "FatFs must be reentrant: audio, AT, transfer and log threads share /SD:");
+BUILD_ASSERT(IS_ENABLED(CONFIG_FS_FATFS_MKFS),
+             "explicit AT+FORMAT needs f_mkfs (CONFIG_FS_FATFS_MKFS)");
+BUILD_ASSERT(!IS_ENABLED(CONFIG_FS_FATFS_MOUNT_MKFS),
+             "mount/probe must never format implicit (CONFIG_FS_FATFS_MOUNT_MKFS=n)");
+BUILD_ASSERT(STORAGE_PROBE_DISK_STATUS_NOMEDIA == DISK_STATUS_NOMEDIA,
+             "storage_probe_policy must mirror DISK_STATUS_NOMEDIA");
 
-/* SD Card and File System */
+/* SD Card and File System. NO_FORMAT is belt-and-braces on top of
+ * CONFIG_FS_FATFS_MOUNT_MKFS=n: mounting or probing a card must never write
+ * it; only an explicit AT+FORMAT / user-confirmed reset formats. */
 static FATFS fat_fs;
 static struct fs_mount_t mp = {
     .type = FS_FATFS,
     .fs_data = &fat_fs,
     .mnt_point = "/SD:",
+    .flags = FS_MOUNT_FLAG_NO_FORMAT,
 };
 static bool sd_mounted = false;
 static bool sd_powered = false;
@@ -75,7 +86,7 @@ static void storage_note_sd_result(int rc)
     }
     if (rc == -EIO && sd_mounted &&
         atomic_inc(&sd_consecutive_eio) + 1 >= SD_EIO_RECOVER_THRESHOLD) {
-        LOG_ERR("SD EIO persists: unmount, power-cycle remount on next access");
+        (void)0;
         atomic_set(&sd_consecutive_eio, 0);
         sd_mounted = false;
     }
@@ -187,7 +198,8 @@ SETTINGS_STATIC_HANDLER_DEFINE(unsynced, UNSYNCED_KEY, NULL,
  * (indicator semantics unchanged); coalesced write follows. Drift window:
  * a power cut before the deferred write persists loses one flag update —
  * the next verification walk self-heals it (conservative direction). */
-static struct k_work_delayable unsynced_save_work_d;
+static void unsynced_save_work_handler(struct k_work *w);
+static K_WORK_DELAYABLE_DEFINE(unsynced_save_work_d, unsynced_save_work_handler);
 
 static void unsynced_save_work_handler(struct k_work *w)
 {
@@ -356,6 +368,12 @@ static int ensure_bucket_directories(const char *session_id)
     char session_dir[STORAGE_PATH_MAX];
     int rc;
 
+    /* Created lazily on the first recording write, never at boot/mount:
+     * storage_init/mount/probe must not write the card. */
+    rc = ensure_directory(STORAGE_BASE_PATH);
+    if (rc != 0) {
+        return rc;
+    }
     rc = storage_path_format(path, sizeof(path), "%s/%.8s", STORAGE_BASE_PATH,
                              session_id);
     if (rc != 0 || (rc = ensure_directory(path)) != 0) {
@@ -411,7 +429,6 @@ static int ensure_time_bucket_chunk_directory(const char *session_id,
 int storage_init(void)
 {
     int rc;
-    struct fs_dirent entry;
 
     /* Enable SD card power via NPM1300 LDO2 */
     const struct device *ldo2 = DEVICE_DT_GET(DT_NODELABEL(npm1300_ldo2));
@@ -466,24 +483,17 @@ int storage_init(void)
 
     /* Restore the persisted untransferred flag (the indicator's fast
      * path - replaces the boot-time card scan). First boot after this
-     * feature / flag lost: seed it once with a verification walk. */
-    k_work_init_delayable(&unsynced_save_work_d, unsynced_save_work_handler);
+     * feature / flag lost: seed it once with a verification walk.
+     * unsynced_save_work_d is statically initialised (K_WORK_DELAYABLE_DEFINE)
+     * so a boot whose mount failed early (blank/unformatted card) can still
+     * schedule it after an explicit AT+FORMAT or first recording. */
     settings_load_subtree("storage");
     if (!unsynced_loaded) {
         (void)storage_has_unsynced_sessions(); /* scans + persists */
     }
 
-    /* Create base REC directory if not exists */
-    rc = fs_stat(STORAGE_BASE_PATH, &entry);
-    if (rc != 0 || entry.type != FS_DIR_ENTRY_DIR)
-    {
-        rc = fs_mkdir(STORAGE_BASE_PATH);
-        if (rc != 0 && rc != -EEXIST)
-        {
-            LOG_ERR("create REC directory: %d", rc);
-            return rc;
-        }
-    }
+    /* No SD write at boot/mount: /SD:/REC is created lazily when a
+     * recording (or an explicit format) actually writes the card. */
 
     update_free_space();
 
@@ -608,7 +618,7 @@ int storage_cleanup(void)
         {
             /* Keep sd_mounted set: the volume is still in use, so the
              * caller must not hand it to another owner. */
-            LOG_ERR("SD unmount failed: %d", rc);
+            (void)0;
         }
     }
     k_mutex_unlock(&sd_lifecycle_mutex);
@@ -740,14 +750,14 @@ int storage_remount(void)
     /* Re-initialize SD card (-ENOTSUP = already initialized, e.g. after MSC release) */
     rc = disk_access_init("SD");
     if (rc != 0 && rc != -ENOTSUP) {
-        LOG_ERR("SD reinit failed: %d", rc);
+        (void)0;
         return rc;
     }
 
     /* Remount FATFS */
     rc = fs_mount(&mp);
     if (rc != 0) {
-        LOG_ERR("SD remount failed: %d", rc);
+        (void)0;
         return rc;
     }
 
@@ -795,7 +805,14 @@ int storage_resume(void)
          * attempt ever reached the card again. */
         sd_power_down();
         if (attempt >= SD_RESUME_ATTEMPTS) {
-            LOG_ERR("SD resume failed: %d", rc);
+            /* Normalize the disk layer's positive DISK_STATUS_NOMEDIA to a
+             * negative error so callers see a uniform "no medium"; a
+             * timeout/EIO stays its own error and is never reported as
+             * "no card". */
+            if (rc == DISK_STATUS_NOMEDIA) {
+                rc = -ENODEV;
+            }
+            LOG_ERR("SD resume %d", rc);
             k_mutex_unlock(&sd_lifecycle_mutex);
             return rc;
         }
@@ -960,7 +977,7 @@ int storage_create_session(const char *session_id, uint8_t channels,
     rc = ensure_bucket_directories(session_id);
     k_mutex_unlock(&recdir_mutex);
     if (rc != 0) {
-        LOG_ERR("create session bucket: %d", rc);
+        (void)0;
         goto fail;
     }
 
@@ -1089,7 +1106,7 @@ int storage_write_chunk(const char *session_id, uint32_t chunk_index,
     rc = fs_open(&file, filepath, FS_O_CREATE | FS_O_WRITE);
     if (rc != 0)
     {
-        LOG_ERR("create chunk file %s: %d", filepath, rc);
+        (void)0;
         return rc;
     }
 
@@ -1099,7 +1116,7 @@ int storage_write_chunk(const char *session_id, uint32_t chunk_index,
 
     if (written != len)
     {
-        LOG_ERR("Write incomplete: %zd != %u", written, len);
+        (void)0;
         sd_full = true;
         return -EIO;
     }
@@ -1125,7 +1142,7 @@ static int flush_write_buffer(void)
     written = fs_write(current_file_ptr, write_buffer, buffer_pos);
     if (written != buffer_pos)
     {
-        LOG_ERR("Buffer flush incomplete: %zd != %u", written, buffer_pos);
+        (void)0;
         storage_note_sd_result(-EIO);
         sd_full = true;
         return -EIO;
@@ -1194,7 +1211,7 @@ int storage_create_file(struct storage_file *file, const char *session_id, uint3
     rc = fs_open(&file->internal_file, filepath, FS_O_CREATE | FS_O_WRITE);
     if (rc != 0)
     {
-        LOG_ERR("create file %s: %d", filepath, rc);
+        (void)0;
         return rc;
     }
 
@@ -1221,7 +1238,7 @@ int storage_write_frame(struct storage_file *file, const uint8_t *data, uint32_t
 
     if (len > 65535)
     {
-        LOG_ERR("Frame too large: %u", len);
+        (void)0;
         return -EINVAL;
     }
 
@@ -1289,7 +1306,7 @@ int storage_close_file(struct storage_file *file)
         rc = flush_write_buffer();
         if (rc != 0)
         {
-            LOG_ERR("flush buffer: %d", rc);
+            (void)0;
         }
     }
 
@@ -1347,7 +1364,7 @@ int storage_read_chunk(const char *session_id, uint32_t chunk_index,
     rc = fs_open(&file, filepath, FS_O_READ);
     if (rc != 0)
     {
-        LOG_ERR("open chunk file %s: %d", filepath, rc);
+        (void)0;
         return rc;
     }
 
@@ -1357,7 +1374,7 @@ int storage_read_chunk(const char *session_id, uint32_t chunk_index,
 
     if (bytes_read < 0)
     {
-        LOG_ERR("Read error: %zd", bytes_read);
+        (void)0;
         return (int)bytes_read;
     }
 
@@ -2299,7 +2316,7 @@ int storage_list_chunks(const char *session_id, uint32_t *chunks, int max_chunks
     rc = fs_opendir(&dirp, dir_path);
     if (rc != 0)
     {
-        LOG_ERR("session dir open %s: %d", dir_path, rc);
+        (void)0;
         return rc;
     }
 
@@ -2411,8 +2428,7 @@ int storage_delete_session(const char *session_id)
     k_mutex_unlock(&recdir_mutex);
     if (!clean || rc != 0)
     {
-        LOG_ERR("delete %s incomplete (contents %d, dir %d)",
-                session_id, !clean, rc);
+        (void)0;
         return -EIO;
     }
 
@@ -2433,41 +2449,122 @@ int storage_abort_session(const char *session_id)
     return storage_delete_session(session_id);
 }
 
+/* Shared 4 KiB format/probe buffer (no extra static RAM). Caller holds
+ * sd_lifecycle_mutex when reading it. */
+static uint8_t storage_format_workbuf[4096];
+
+/* Probe the card slot at the DISK layer and fingerprint the media present:
+ *   0 + *present=true  -> card present and sector 0 readable, fp in *fp_out
+ *   0 + *present=false -> slot proven empty (DISK_STATUS_NOMEDIA / -ENODEV
+ *                         from disk_access_init)
+ *   <0                 -> timeout/EIO/unreadable: NOT "no card"
+ * Never mounts or calls fs_mount(): with CONFIG_FS_FATFS_MOUNT_MKFS=n FatFs
+ * maps FR_NO_FILESYSTEM to -ENODEV, which must not be confused with an empty
+ * slot (a blank/exFAT/corrupt-card is PRESENT and may be erased only after
+ * explicit confirmation). The fingerprint is the IEEE CRC32 of sector 0 (the
+ * volume's boot sector), used to prove a reset formats the same card it
+ * recorded. */
+int storage_probe_media(bool *present_out, uint32_t *fp_out)
+{
+    int rc;
+    bool powered_here = false;
+
+    if (present_out == NULL || fp_out == NULL) {
+        return -EINVAL;
+    }
+    *present_out = false;
+    *fp_out = 0U;
+
+    k_mutex_lock(&sd_lifecycle_mutex, K_FOREVER);
+
+    /* An unmounted card may be powered down or left in an unknown state by a
+     * failed resume/format: start from a clean power cycle so the disk layer
+     * sees the media as it is now. A mounted card is already initialised and
+     * stays mounted (no power-down below). */
+    if (!sd_mounted) {
+        if (sd_powered) {
+            sd_power_down();
+            k_msleep(20);
+        }
+        sd_power_up();
+        powered_here = true;
+        rc = disk_access_init("SD");
+        if (rc != 0) {
+            enum storage_probe_init_result res =
+                storage_probe_classify_init(rc);
+
+            if (res == STORAGE_PROBE_INIT_READY) {
+                rc = 0; /* -ENOTSUP: already initialised */
+            } else {
+                sd_power_down();
+                k_mutex_unlock(&sd_lifecycle_mutex);
+                if (res == STORAGE_PROBE_INIT_ABSENT) {
+                    return 0; /* slot proven empty: present stays false */
+                }
+                return storage_probe_normalize_error(rc);
+            }
+        }
+    }
+
+    rc = disk_access_read("SD", storage_format_workbuf, 0U, 1U);
+    if (rc == 0) {
+        *present_out = true;
+        *fp_out = crc32_ieee(storage_format_workbuf, 512U);
+    }
+    if (powered_here) {
+        /* Temporary power-up ends here: leave the card off, never half up. */
+        sd_power_down();
+    }
+    k_mutex_unlock(&sd_lifecycle_mutex);
+    if (rc != 0) {
+        return storage_probe_normalize_error(rc);
+    }
+    return 0;
+}
+
 int storage_format_card(void)
 {
     int rc;
+    bool was_mounted = false;
+    bool powered_here = false;
 
-    /* The idle power-gate unmounts the SD after 45 s of inactivity — a
-     * format request arriving over BLE while idle must lazily remount
-     * first, or it fails -ENODEV and (previously) the AT response still
-     * claimed success while every recording survived the "factory reset". */
-    rc = storage_ensure_mounted();
-    if (rc != 0)
-    {
-        return rc;
-    }
-
-    /* Serialize against the idle power-gate: it takes the same mutex, so
-     * it cannot cut LDO2 or unmount the card between our unmount and the
-     * remount below. (storage_ensure_mounted() above takes it itself, so
-     * it must be called before this lock.) */
+    /* Explicit format only (AT+FORMAT / user-confirmed reset). This is the
+     * ONLY path in storage.c that writes a card; mounting/probing never
+     * formats (CONFIG_FS_FATFS_MOUNT_MKFS=n + FS_MOUNT_FLAG_NO_FORMAT).
+     * A blank/unformatted card cannot be mounted, so this powers and
+     * initialises the card itself instead of requiring a prior mount. */
     k_mutex_lock(&sd_lifecycle_mutex, K_FOREVER);
 
     /* 1. Unmount. Check the result: if an open file still holds the volume
      * (FS log backend, transfer handle), f_mkfs() on the still-mounted
      * volume would fail or corrupt it. */
-    rc = fs_unmount(&mp);
-    if (rc != 0 && rc != -EINVAL)
-    {
-        LOG_ERR("Unmount before format failed: %d", rc);
-        k_mutex_unlock(&sd_lifecycle_mutex);
-        return rc;
+    if (sd_mounted) {
+        rc = fs_unmount(&mp);
+        if (rc != 0 && rc != -EINVAL) {
+            (void)0;
+            k_mutex_unlock(&sd_lifecycle_mutex);
+            return rc;
+        }
+        sd_mounted = false;
+        was_mounted = true;
     }
-    sd_mounted = false;
 
-    /* 2. Format */
-    static uint8_t workbuf[4096];
+    /* 2. Power/initialise the card when the idle power-gate or a blank card
+     * left it down (the disk layer must be initialised before f_mkfs). */
+    if (!sd_powered) {
+        sd_power_up();
+        sd_powered = true;
+        powered_here = true;
+        rc = disk_access_init("SD");
+        if (rc != 0 && rc != -ENOTSUP) {
+            (void)0;
+            sd_power_down();
+            k_mutex_unlock(&sd_lifecycle_mutex);
+            return (rc == DISK_STATUS_NOMEDIA) ? -ENODEV : rc;
+        }
+    }
 
+    /* 3. Format */
     MKFS_PARM opt = {
         .fmt = FM_FAT32,
         .n_fat = 1,
@@ -2475,16 +2572,22 @@ int storage_format_card(void)
         .n_root = 0,
         .au_size = 0};
 
-    rc = f_mkfs("SD:", &opt, workbuf, sizeof(workbuf));
+    rc = f_mkfs("SD:", &opt, storage_format_workbuf,
+                sizeof(storage_format_workbuf));
 
-    if (rc != FR_OK)
-    {
-        LOG_ERR("f_mkfs failed: %d", rc);
-        /* Best effort: put the old volume back so a failed format does not
-         * leave the device with an unmounted card. */
-        if (fs_mount(&mp) == 0)
-        {
-            sd_mounted = true;
+    if (rc != FR_OK) {
+        (void)0;
+        /* Best effort: put the old volume back so a failed format of an
+         * already-formatted card does not leave it unmounted. A card that
+         * was powered up here is powered back down (never left half up). */
+        if (was_mounted && !powered_here) {
+            if (fs_mount(&mp) == 0) {
+                sd_mounted = true;
+            } else {
+                sd_power_down();
+            }
+        } else {
+            sd_power_down();
         }
         k_mutex_unlock(&sd_lifecycle_mutex);
         return -EIO;
@@ -2499,29 +2602,36 @@ int storage_format_card(void)
 
     (void)disk_access_ioctl("SD", DISK_IOCTL_CTRL_DEINIT, &force);
     rc = disk_access_init("SD");
-    if (rc != 0) {
-        LOG_ERR("Disk init failed after format: %d", rc);
+    if (rc != 0 && rc != -ENOTSUP) {
+        (void)0;
+        sd_power_down();
         k_mutex_unlock(&sd_lifecycle_mutex);
-        return rc;
+        return (rc == DISK_STATUS_NOMEDIA) ? -ENODEV : rc;
     }
 
-    /* 3. Remount */
+    /* 4. Remount */
     rc = fs_mount(&mp);
-    if (rc != 0)
-    {
-        LOG_ERR("Remount failed after format: %d", rc);
+    if (rc != 0) {
+        (void)0;
+        sd_power_down();
         k_mutex_unlock(&sd_lifecycle_mutex);
         return rc;
     }
 
     sd_mounted = true;
+    sd_powered = true;
+    sd_lease_until_ms = k_uptime_get() + SD_USE_LEASE_MS;
 
-    /* 4. Recreate REC directory */
-    fs_mkdir(STORAGE_BASE_PATH);
+    /* 5. Recreate REC directory */
+    (void)fs_mkdir(STORAGE_BASE_PATH);
 
     storage_set_unsynced(false);
+    (void)update_free_space();
 
     k_mutex_unlock(&sd_lifecycle_mutex);
+    if (sd_activity_cb) {
+        sd_activity_cb(); /* re-arm idle power-off timer after explicit format */
+    }
     return 0;
 }
 
@@ -2711,7 +2821,7 @@ static int create_marks_file(const char *marks_path)
     rc = fs_open(&file, marks_path, FS_O_CREATE | FS_O_WRITE);
     if (rc != 0)
     {
-        LOG_ERR("create marks.bin: %d", rc);
+        (void)0;
         return rc;
     }
 
@@ -2720,7 +2830,6 @@ static int create_marks_file(const char *marks_path)
     written = fs_write(&file, header, 6);
     if (written != 6)
     {
-        LOG_ERR("write marks.bin header: %zd", written);
         fs_close(&file);
         return -EIO;
     }
@@ -2745,7 +2854,6 @@ static int create_session_json(const char *json_path, const char *session_id,
     rc = fs_open(&file, json_path, FS_O_CREATE | FS_O_WRITE);
     if (rc != 0)
     {
-        LOG_ERR("create session.json: %d", rc);
         return rc;
     }
 
@@ -2764,7 +2872,6 @@ static int create_session_json(const char *json_path, const char *session_id,
 
     if (len < 0 || len >= (int)sizeof(json_buf))
     {
-        LOG_ERR("Failed to format session.json");
         fs_close(&file);
         return -ENOMEM;
     }
@@ -2772,7 +2879,6 @@ static int create_session_json(const char *json_path, const char *session_id,
     written = fs_write(&file, json_buf, len);
     if (written != len)
     {
-        LOG_ERR("session.json write %zd!=%d", written, len);
         fs_close(&file);
         return -EIO;
     }
@@ -2881,7 +2987,6 @@ static int update_session_json(const char *session_id, uint32_t duration_sec,
     rc = fs_open(&file, json_path, FS_O_CREATE | FS_O_WRITE);
     if (rc != 0)
     {
-        LOG_ERR("session.json open(update) %d", rc);
         k_mutex_unlock(&session_json_mutex);
         return rc;
     }
@@ -2905,7 +3010,6 @@ static int update_session_json(const char *session_id, uint32_t duration_sec,
 
     if (len < 0 || len >= (int)sizeof(json_buf))
     {
-        LOG_ERR("Failed to format session.json");
         fs_close(&file);
         k_mutex_unlock(&session_json_mutex);
         return -ENOMEM;
@@ -2914,7 +3018,6 @@ static int update_session_json(const char *session_id, uint32_t duration_sec,
     written = fs_write(&file, json_buf, len);
     if (written != len)
     {
-        LOG_ERR("session.json write %zd!=%d", written, len);
         fs_close(&file);
         k_mutex_unlock(&session_json_mutex);
         return -EIO;
@@ -2972,7 +3075,6 @@ int storage_add_bookmark(const char *session_id, uint32_t offset_sec)
         rc = fs_open(&file, filepath, FS_O_READ | FS_O_WRITE);
         if (rc != 0)
         {
-            LOG_ERR("open bookmarks file: %d", rc);
             return rc;
         }
 
@@ -2981,7 +3083,6 @@ int storage_add_bookmark(const char *session_id, uint32_t offset_sec)
         ret = fs_read(&file, header, sizeof(header));
         if (ret != sizeof(header))
         {
-            LOG_ERR("read bookmark header: %zd", ret);
             fs_close(&file);
             return -EIO;
         }
@@ -2989,7 +3090,6 @@ int storage_add_bookmark(const char *session_id, uint32_t offset_sec)
         /* Verify magic */
         if (memcmp(header, BOOKMARK_MAGIC, 4) != 0)
         {
-            LOG_ERR("Invalid bookmark magic");
             fs_close(&file);
             return -EIO;
         }
@@ -3003,7 +3103,6 @@ int storage_add_bookmark(const char *session_id, uint32_t offset_sec)
         rc = fs_seek(&file, 4, FS_SEEK_SET);
         if (rc != 0)
         {
-            LOG_ERR("seek to count position: %d", rc);
             fs_close(&file);
             return rc;
         }
@@ -3012,7 +3111,6 @@ int storage_add_bookmark(const char *session_id, uint32_t offset_sec)
         ret = fs_write(&file, &count, 2);
         if (ret != 2)
         {
-            LOG_ERR("write bookmark count: %zd", ret);
             fs_close(&file);
             return -EIO;
         }
@@ -3021,7 +3119,6 @@ int storage_add_bookmark(const char *session_id, uint32_t offset_sec)
         rc = fs_seek(&file, 0, FS_SEEK_END);
         if (rc != 0)
         {
-            LOG_ERR("seek to end: %d", rc);
             fs_close(&file);
             return rc;
         }
@@ -3030,7 +3127,6 @@ int storage_add_bookmark(const char *session_id, uint32_t offset_sec)
         ret = fs_write(&file, &offset_sec, sizeof(uint32_t));
         if (ret != sizeof(uint32_t))
         {
-            LOG_ERR("write bookmark: %zd", ret);
             fs_close(&file);
             return -EIO;
         }
@@ -3046,7 +3142,6 @@ int storage_add_bookmark(const char *session_id, uint32_t offset_sec)
         rc = fs_open(&file, filepath, FS_O_CREATE | FS_O_WRITE);
         if (rc != 0)
         {
-            LOG_ERR("create bookmarks file: %d", rc);
             return rc;
         }
 
@@ -3058,7 +3153,6 @@ int storage_add_bookmark(const char *session_id, uint32_t offset_sec)
         ret = fs_write(&file, header, sizeof(header));
         if (ret != sizeof(header))
         {
-            LOG_ERR("write bookmark header: %zd", ret);
             fs_close(&file);
             return -EIO;
         }
@@ -3067,7 +3161,6 @@ int storage_add_bookmark(const char *session_id, uint32_t offset_sec)
         ret = fs_write(&file, &offset_sec, sizeof(uint32_t));
         if (ret != sizeof(uint32_t))
         {
-            LOG_ERR("write first bookmark: %zd", ret);
             fs_close(&file);
             return -EIO;
         }
@@ -3121,7 +3214,6 @@ int storage_get_bookmarks(const char *session_id, int page, int per_page,
     ret = fs_read(&file, header, sizeof(header));
     if (ret != sizeof(header))
     {
-        LOG_ERR("Invalid bookmark file");
         fs_close(&file);
         return -EIO;
     }
@@ -3129,7 +3221,7 @@ int storage_get_bookmarks(const char *session_id, int page, int per_page,
     /* Verify magic */
     if (memcmp(header, BOOKMARK_MAGIC, 4) != 0)
     {
-        LOG_ERR("Invalid bookmark magic");
+        (void)0;
         fs_close(&file);
         return -EIO;
     }
@@ -3171,7 +3263,6 @@ int storage_get_bookmarks(const char *session_id, int page, int per_page,
     ret = fs_seek(&file, seek_pos, FS_SEEK_SET);
     if (ret < 0)
     {
-        LOG_ERR("Failed to seek to bookmark position");
         fs_close(&file);
         return ret;
     }

@@ -75,6 +75,10 @@ int ble_register_cmd_callback(ble_cmd_callback_t callback);
  * @return 0 on success, negative error code on failure
  */
 int ble_send(const uint8_t *data, uint16_t len);
+/* Monotonic connection generation (bumped on connect/disconnect). Replies
+ * captured at command submission are delivered only to that exact link. */
+uint32_t ble_conn_generation(void);
+int ble_send_on_gen(uint32_t conn_gen, const uint8_t *data, uint16_t len);
 
 /**
  * @brief Send file data via BLE notification (uses FILE_DATA characteristic)
@@ -212,6 +216,9 @@ void ble_request_rtc_conn_params(bool rtc);
  * radio-hungry RPU start doesn't supervise the link out. */
 void ble_set_wifi_busy(bool busy);
 
+/* Resume a persisted new-owner credential handoff after boot. */
+void ble_owner_handoff_resume(void);
+
 /**
  * @brief Get the currently negotiated connection interval
  *
@@ -287,5 +294,9 @@ int ble_notify_mark(const char *session_id, int mark_count);
  * @return 0 on success, negative error code on failure
  */
 int ble_notify_event(const char *name, const char *status);
+
+/* True when the current BLE connection is the bonded owner at L2 and no
+ * owner-reset handoff is pending (gates management commands/replies). */
+bool ble_owner_command_allowed(void);
 
 #endif /* CLIP_BLE_H */

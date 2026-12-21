@@ -22,8 +22,13 @@
 #include "config.h"
 #include "clip_event.h"
 #include "rtc_stream.h"
+#include "wifi.h"
+#include "wifi_udp.h"
+#include "ble_bond_policy.h"
+#include "owner_reset_policy.h"
+#include "reset_txn_policy.h"
 
-LOG_MODULE_REGISTER(ble, LOG_LEVEL_WRN); /* flash budget: INF kept for battery/wifi/storage/button/audio/main */
+LOG_MODULE_REGISTER(ble, LOG_LEVEL_ERR); /* flash budget: INF kept for battery/wifi/storage/button/audio/main */
 
 /* BLE context */
 static struct ble_context ble_ctx = {
@@ -65,8 +70,33 @@ static struct bt_data sd[1];
 static uint8_t adv_flags = BT_LE_AD_GENERAL | BT_LE_AD_NO_BREDR;
 static uint8_t svc_uuid_bytes[16];
 
-/* Bond count before current connection (for detecting new pairing) */
-static int prev_bond_count;
+/* Bonded peers seen at connect time (address-based new-owner detection;
+ * handles MAX_PAIRED=1 overwrite where the bond count stays 1). */
+static struct ble_bond_snapshot pairing_bond_snapshot;
+static uint8_t pairing_peer_addr[BLE_BOND_ADDR_LEN];
+/* Pre-pairing persisted key snapshot for the pairing peer (length + content
+ * fingerprint only, never key material): proves THIS pairing changed it. */
+static bool pairing_pre_key_valid;
+static bool pairing_pre_key_present;
+static uint32_t pairing_pre_key_len;
+static uint32_t pairing_pre_key_hash;
+static uint8_t pairing_pre_key_addr[BLE_BOND_ADDR_LEN];
+
+/* New-owner credential/AP-password handoff (runs off the BT callback). */
+static struct k_work_delayable owner_handoff_work;
+static bool owner_prearm_active;
+static bool owner_prearm_clean;
+static bool owner_prearm_resume_udp;
+static uint32_t owner_prearm_gen;
+static uint32_t owner_handoff_gen;
+static atomic_t ble_conn_gen = ATOMIC_INIT(1);
+static void owner_prearm_cancel(void);
+/* Current BLE connection belongs to the bonded owner at L2 and may drive
+ * management commands / receive replies. */
+static bool owner_conn_bonded;
+static bool owner_off_req_sent;
+static uint32_t owner_off_gen;
+static uint8_t owner_handoff_phase;
 
 /* Work queue for advertising restart */
 /* Advertising must be on whenever no peer is connected. Zephyr does not
@@ -123,24 +153,29 @@ static void security_request_handler(struct k_work *work)
 
         int sec_err = bt_conn_set_security(ble_ctx.conn, BT_SECURITY_L2);
         if (sec_err) {
-            LOG_ERR("Security request failed: %d", sec_err);
             if (sec_err == -ENOMEM) {
-                /* Keys pool is full of stale/unloadable bonds. This happens
-                 * after an incompatible upgrade with
-                 * MAX_PAIRED=1: a bond for this peer exists in settings but
-                 * can't be loaded into the single RAM slot, which another
-                 * (stale) bond occupies -> bt_keys_get_addr() returns NULL.
-                 *
-                 * This path only runs for a peer we consider bonded (we only
-                 * request security for bonded peers); a stranger is not
-                 * bonded, never gets a security request, and so can never
-                 * reach here. So clearing here cannot be used to evict an
-                 * owner — it only drops bonds that are already unusable.
-                 * Clear them and disconnect so the peer re-pairs fresh. */
-                LOG_WRN("bond pool full, clearing stale");
-                (void)ble_clear_bonds();
-                (void)bt_conn_disconnect(ble_ctx.conn,
-                                         BT_HCI_ERR_REMOTE_USER_TERM_CONN);
+                /* Keys pool full: the single RAM slot (MAX_PAIRED=1) is
+                 * occupied by the stored owner. In Production
+                 * (CONFIG_BT_KEYS_OVERWRITE_OLDEST=n) a stranger that
+                 * connects here must NEVER evict the owner's bond: only a
+                 * peer that is itself the known bonded owner (a load
+                 * anomaly) or a build with overwrite-oldest enabled may
+                 * clear bonds. Otherwise refuse the stranger with
+                 * AUTH_FAIL and keep the owner's bond intact. */
+                enum ble_bond_full_action act = ble_bond_pool_full_action(
+                    owner_conn_bonded,
+                    IS_ENABLED(CONFIG_BT_KEYS_OVERWRITE_OLDEST));
+
+                if (act == BLE_BOND_FULL_CLEAR) {
+                    (void)0;
+                    (void)ble_clear_bonds();
+                    (void)bt_conn_disconnect(
+                        ble_ctx.conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
+                } else {
+                    (void)0;
+                    (void)bt_conn_disconnect(
+                        ble_ctx.conn, BT_HCI_ERR_AUTH_FAIL);
+                }
             }
         } else {
             LOG_INF("sec req sent");
@@ -500,11 +535,8 @@ static void adv_timeout_handler(struct k_work *work)
 	LOG_INF("slow adv");
 	is_fast_adv = false;
 	bt_le_adv_stop();
-	int err = bt_le_adv_start(&adv_param_slow, ad, ARRAY_SIZE(ad),
-				  sd, ARRAY_SIZE(sd));
-	if (err && err != -EALREADY) {
-		LOG_ERR("slow adv start failed: %d", err);
-	}
+	(void)bt_le_adv_start(&adv_param_slow, ad, ARRAY_SIZE(ad),
+			      sd, ARRAY_SIZE(sd));
 }
 
 /* BLE inactivity timeout handler - disconnect after 5 minutes idle */
@@ -539,7 +571,6 @@ static void adv_work_handler(struct k_work *work)
 		return;
 	}
 	if (err) {
-		LOG_ERR("adv restart failed: %d", err);
 		return;
 	}
 
@@ -556,6 +587,479 @@ static void count_bond_cb(const struct bt_bond_info *info, void *user_data)
     (*count)++;
 }
 
+static void bond_addr_pack(const bt_addr_le_t *addr,
+                           uint8_t out[BLE_BOND_ADDR_LEN])
+{
+    memcpy(out, addr->a.val, 6U);
+    out[6] = addr->type;
+}
+
+static void bond_snapshot_cb(const struct bt_bond_info *info, void *user_data)
+{
+    struct ble_bond_snapshot *snap = (struct ble_bond_snapshot *)user_data;
+    uint8_t addr[BLE_BOND_ADDR_LEN];
+
+    bond_addr_pack(&info->addr, addr);
+    ble_bond_snapshot_add(snap, addr);
+}
+
+uint32_t ble_conn_generation(void)
+{
+    return (uint32_t)atomic_get(&ble_conn_gen);
+}
+
+static void ble_conn_gen_bump(void)
+{
+    uint32_t v = (uint32_t)atomic_inc(&ble_conn_gen) + 1U;
+
+    if (v == 0U) {
+        v = 1U;
+        atomic_set(&ble_conn_gen, (atomic_val_t)v);
+    }
+}
+
+/* Persisted BT key path for a peer (same encoding as bt_settings_encode_key
+ * with BT_ID_DEFAULT): "bt/keys/<addr reversed hex><type>". */
+static void ble_key_path(const bt_addr_le_t *addr, char *path, size_t len)
+{
+    snprintf(path, len, "bt/keys/%02x%02x%02x%02x%02x%02x%u",
+             addr->a.val[5], addr->a.val[4], addr->a.val[3],
+             addr->a.val[2], addr->a.val[1], addr->a.val[0],
+             (unsigned)addr->type);
+}
+
+#define BLE_KEY_REC_MAX 256U
+
+struct ble_key_state {
+    ssize_t state;   /* >0: present with length; 0: proven absent; <0: error */
+    uint32_t len;
+    uint32_t hash;
+};
+
+static uint32_t ble_key_hash(const uint8_t *buf, size_t len)
+{
+    uint32_t h = 2166136261u;
+
+    for (size_t i = 0; i < len; i++) {
+        h ^= buf[i];
+        h *= 16777619u;
+    }
+    return h;
+}
+
+/* Read the persisted key record state for @p addr. Distinguishes a proven
+ * absence (0), a present record (>0, with length + content fingerprint) and
+ * a backend read error (<0). Never logs the record contents. */
+static struct ble_key_state ble_persisted_key_state(const bt_addr_le_t *addr)
+{
+    struct ble_key_state st = { .state = -EINVAL, .len = 0U, .hash = 0U };
+    char path[40];
+    uint8_t buf[BLE_KEY_REC_MAX];
+
+    if (addr == NULL) {
+        return st;
+    }
+    ble_key_path(addr, path, sizeof(path));
+    ssize_t len = settings_get_val_len(path);
+
+    if (len < 0) {
+        st.state = len;
+        return st;
+    }
+    if (len == 0) {
+        st.state = 0;
+        return st;
+    }
+    if (len > (ssize_t)sizeof(buf)) {
+        st.state = -EOVERFLOW;
+        return st;
+    }
+    ssize_t rc = settings_load_one(path, buf, sizeof(buf));
+
+    if (rc != len) {
+        st.state = (rc < 0) ? rc : -EIO;
+        memset(buf, 0, sizeof(buf));
+        return st;
+    }
+    st.state = len;
+    st.len = (uint32_t)len;
+    st.hash = ble_key_hash(buf, (size_t)len);
+    memset(buf, 0, sizeof(buf));
+    return st;
+}
+
+struct ble_key_scan {
+    uint8_t count;
+    char names[CONFIG_BT_MAX_PAIRED + 2][24];
+};
+
+static int ble_key_scan_cb(const char *key, size_t len,
+                           settings_read_cb read_cb, void *cb_arg,
+                           void *param)
+{
+    struct ble_key_scan *scan = (struct ble_key_scan *)param;
+
+    ARG_UNUSED(len);
+    ARG_UNUSED(read_cb);
+    ARG_UNUSED(cb_arg);
+    if (scan != NULL && key != NULL &&
+        scan->count < ARRAY_SIZE(scan->names)) {
+        strncpy(scan->names[scan->count], key,
+                sizeof(scan->names[0]) - 1);
+        scan->names[scan->count][sizeof(scan->names[0]) - 1] = '\0';
+        scan->count++;
+    }
+    return 0;
+}
+
+/* Probe that the settings store is readable at all (a backend open/read
+ * failure must never be mistaken for "no keys left"). A missing settings
+ * file (-ENOENT) is a valid empty store. */
+static bool ble_settings_store_readable(void)
+{
+    ssize_t probe = settings_get_val_len("config/__probe");
+
+    return probe >= 0 || probe == -ENOENT;
+}
+
+/* Returns 0 only when every persisted bt/keys record is proven deleted.
+ * A delete error, a record that survives deletion, or an unreadable store
+ * returns a negative error (fail closed). Never logs key contents. */
+static int ble_persist_keys_gone(void)
+{
+    char path[64];
+    struct ble_key_scan scan;
+    int err = 0;
+
+    if (!ble_settings_store_readable()) {
+        return -EIO;
+    }
+    memset(&scan, 0, sizeof(scan));
+    (void)settings_load_subtree_direct("bt/keys", ble_key_scan_cb, &scan);
+    for (uint8_t i = 0; i < scan.count; i++) {
+        int drc;
+
+        snprintf(path, sizeof(path), "bt/keys/%s", scan.names[i]);
+        drc = settings_delete(path);
+        if (drc != 0 && drc != -ENOENT) {
+            err = drc;
+        }
+        if (ble_settings_store_readable() &&
+            settings_get_val_len(path) != 0) {
+            err = err ? err : -EIO;
+        }
+    }
+    if (err != 0) {
+        return err;
+    }
+    memset(&scan, 0, sizeof(scan));
+    (void)settings_load_subtree_direct("bt/keys", ble_key_scan_cb, &scan);
+    if (scan.count != 0) {
+        return -EIO;
+    }
+    return ble_settings_store_readable() ? 0 : -EIO;
+}
+
+static int ble_delete_persisted_key(const bt_addr_le_t *addr)
+{
+    char path[40];
+    int err = 0;
+
+    if (addr == NULL) {
+        return -EINVAL;
+    }
+    ble_key_path(addr, path, sizeof(path));
+    for (int i = 0; i < 3; i++) {
+        struct ble_key_state st = ble_persisted_key_state(addr);
+
+        if (st.state == 0) {
+            /* Absent, but never hide a settings_delete error observed on
+             * the way here: the caller verifies the result fail-closed. */
+            return err;
+        }
+        if (st.state < 0) {
+            err = (int)st.state;
+        }
+        int drc = settings_delete(path);
+
+        if (drc != 0 && drc != -ENOENT) {
+            err = drc;
+        }
+    }
+    struct ble_key_state st = ble_persisted_key_state(addr);
+
+    if (st.state == 0) {
+        return err;
+    }
+    if (st.state < 0) {
+        return (int)st.state;
+    }
+    return err != 0 ? err : -EIO;
+}
+
+enum owner_handoff_step {
+    OWNER_OH_START = 0,
+    OWNER_OH_STOP_WIFI,
+    OWNER_OH_CLEAR,
+};
+
+/* Async tick state machine: never blocks or sleeps here (DHCP, recovery,
+ * OTA, low-battery and BLE self-heal share the system queue). Runs on the
+ * maintenance work queue instead so slow settings writes never stall
+ * k_sys_work_q. Progress is a short k_work_reschedule(100 ms) poll while
+ * WiFi converges; failures keep the persisted txn/gate closed and retry. */
+static bool owner_txn_current(void)
+{
+    struct clip_reset_txn txn;
+
+    if (owner_handoff_gen != 0U && config_reset_txn_owned(CLIP_RESET_OWNER,
+                                                          owner_handoff_gen)) {
+        return true;
+    }
+    if (config_reset_txn_get(&txn)) {
+        if (txn.op != CLIP_RESET_OWNER) {
+            return false;
+        }
+        owner_handoff_gen = txn.gen;
+        return true;
+    }
+    return false;
+}
+
+static void owner_handoff_work_handler(struct k_work *work)
+{
+    int err = 0;
+
+    ARG_UNUSED(work);
+
+    if (config_reset_txn_is_quarantined()) {
+        /* Unknown/corrupt persisted transaction: stay isolated; never guess
+         * an OWNER handoff. Recovery is an explicit AT+FACTORY/PAIR reset. */
+        owner_handoff_phase = OWNER_OH_START;
+        return;
+    }
+    switch (owner_handoff_phase) {
+    case OWNER_OH_START:
+        wifi_udp_block();
+        wifi_scan_cancel();
+        at_server_invalidate_pending();
+        {
+            struct clip_reset_txn txn;
+
+            if (config_reset_txn_get(&txn) && txn.op != CLIP_RESET_OWNER) {
+                /* Another transaction (PAIR/FACTORY) owns the marker: never
+                 * touch or finish it from the new-owner handoff. */
+                owner_handoff_phase = OWNER_OH_START;
+                owner_off_req_sent = false;
+                return;
+            }
+        }
+        err = config_owner_reset_persist_marker();
+        if (err != 0) {
+            break;
+        }
+        if (!owner_txn_current()) {
+            return;
+        }
+        owner_off_req_sent = false;
+        owner_off_gen = 0;
+        owner_handoff_phase = OWNER_OH_STOP_WIFI;
+        /* fall through */
+    case OWNER_OH_STOP_WIFI:
+        if (!owner_txn_current()) {
+            owner_handoff_phase = OWNER_OH_START;
+            owner_off_req_sent = false;
+            return;
+        }
+        if (wifi_is_running() || wifi_on_pending()) {
+            (void)wifi_sta_abort_connecting();
+            if (!owner_off_req_sent) {
+                uint32_t gen = 0U;
+
+                if (wifi_request_mode_async_gen(WIFI_RADIO_MODE_OFF, &gen,
+                                                NULL) == 0) {
+                    owner_off_req_sent = true;
+                    owner_off_gen = gen;
+                }
+            } else {
+                int rc = 0;
+                int wrc = owner_off_gen != 0U ?
+                    wifi_wait_request_done(owner_off_gen, K_NO_WAIT, &rc) :
+                    0;
+
+                if (wrc == 0) {
+                    owner_off_req_sent = false;
+                    owner_off_gen = 0;
+                    if (rc != 0) {
+                        (void)0;
+                    }
+                } else if (wrc == -ESTALE) {
+                    /* Completed and evicted from the done ring. */
+                    owner_off_req_sent = false;
+                    owner_off_gen = 0;
+                }
+            }
+            if (wifi_recovery_terminal()) {
+                /* Terminal recovery cannot converge by polling: keep the
+                 * gate closed and retry slowly (no 100 ms spin). */
+                (void)0;
+                k_work_reschedule_for_queue(clip_maintenance_workq(),
+                                            &owner_handoff_work,
+                                            K_SECONDS(5));
+                return;
+            }
+            k_work_reschedule_for_queue(clip_maintenance_workq(),
+                                        &owner_handoff_work, K_MSEC(100));
+            return;
+        }
+        if (clip_event_get_state() == CLIP_STATE_WIFI_SYNC) {
+            (void)clip_post_event(CLIP_EVENT_WIFI_OFF);
+            k_work_reschedule_for_queue(clip_maintenance_workq(),
+                                        &owner_handoff_work, K_MSEC(100));
+            return;
+        }
+        owner_off_req_sent = false;
+        owner_off_gen = 0;
+        owner_handoff_phase = OWNER_OH_CLEAR;
+        /* fall through */
+    case OWNER_OH_CLEAR:
+    default:
+        if (!owner_txn_current()) {
+            owner_handoff_phase = OWNER_OH_START;
+            return;
+        }
+        (void)wifi_sta_token_clear();
+        wifi_set_mode_sta(false);
+        {
+            struct clip_reset_txn txn;
+            enum clip_owner_resume_step step;
+
+            if (!config_reset_txn_get(&txn)) {
+                owner_handoff_phase = OWNER_OH_START;
+                return;
+            }
+            step = clip_reset_txn_owner_resume_step(txn.op, txn.phase);
+            /* A retry or boot resume at CONFIG/DONE must never re-run the
+             * completed credential wipe or regress the strict adjacent
+             * chain (DONE -> CONFIG would fail forever). */
+            switch (step) {
+            case CLIP_OWNER_STEP_CLEAR_AND_ADVANCE:
+                err = config_clear_owner_credentials();
+                if (err != 0) {
+                    break;
+                }
+                err = config_reset_txn_advance(owner_handoff_gen,
+                                               CLIP_RESET_OWNER,
+                                               CLIP_RESET_PHASE_CONFIG);
+                if (err != 0) {
+                    break;
+                }
+                /* fall through */
+            case CLIP_OWNER_STEP_ADVANCE_DONE:
+                err = config_reset_txn_advance(owner_handoff_gen,
+                                               CLIP_RESET_OWNER,
+                                               CLIP_RESET_PHASE_DONE);
+                break;
+            case CLIP_OWNER_STEP_FINISH:
+                /* DONE already persisted: finish only. */
+                err = 0;
+                break;
+            default:
+                err = -EINVAL;
+                break;
+            }
+            if (err != 0) {
+                break;
+            }
+        }
+        err = config_reset_txn_finish(owner_handoff_gen, CLIP_RESET_OWNER);
+        if (err != 0) {
+            break;
+        }
+        owner_handoff_gen = 0;
+        owner_handoff_phase = OWNER_OH_START;
+        return;
+    }
+    (void)0;
+    k_work_reschedule_for_queue(clip_maintenance_workq(),
+                                &owner_handoff_work, K_SECONDS(1));
+}
+
+static void owner_handoff_kick(void)
+{
+    owner_handoff_phase = OWNER_OH_START;
+    owner_off_req_sent = false;
+    owner_off_gen = 0;
+    owner_handoff_gen = 0;
+    (void)k_work_reschedule_for_queue(clip_maintenance_workq(),
+                                      &owner_handoff_work, K_NO_WAIT);
+}
+static void owner_prearm_cancel(void)
+{
+    bool clean = owner_prearm_clean;
+    bool resume_udp = owner_prearm_resume_udp;
+    uint32_t gen = owner_prearm_gen;
+
+    if (!owner_prearm_active) {
+        return;
+    }
+    owner_prearm_active = false;
+    owner_prearm_clean = false;
+    owner_prearm_resume_udp = false;
+    owner_prearm_gen = 0;
+    if (!clean) {
+        return;
+    }
+    int drc = config_reset_txn_disarm(gen, CLIP_RESET_OWNER);
+
+    if (drc != 0) {
+        owner_handoff_kick();
+        return;
+    }
+    /* Resume only on the committed operational mode; a state mismatch fails
+     * closed rather than downgrading STA to unauthenticated AP. */
+    if (resume_udp && wifi_udp_is_running() && wifi_is_operational()) {
+        enum wifi_radio_mode mode = wifi_get_mode();
+        if (mode == WIFI_RADIO_MODE_STA || mode == WIFI_RADIO_MODE_AP) {
+            (void)wifi_udp_start(mode == WIFI_RADIO_MODE_STA);
+        }
+    }
+}
+
+void ble_owner_handoff_resume(void)
+{
+    struct clip_reset_txn txn;
+
+    if (config_reset_txn_is_quarantined()) {
+        return;
+    }
+    if (config_reset_txn_get(&txn)) {
+        if (txn.op != CLIP_RESET_OWNER) {
+            /* PAIR/FACTORY is resumed by the reset worker; never hijack. */
+            return;
+        }
+        owner_handoff_kick();
+        return;
+    }
+    if (config_owner_reset_pending() || config_owner_reset_active()) {
+        owner_handoff_kick();
+    }
+}
+
+bool ble_owner_command_allowed(void)
+{
+    if (ble_ctx.conn == NULL) {
+        return false;
+    }
+    /* Submission is gated separately (cmd_recv_write/at_server); the reply
+     * point only requires the bonded current owner at L2 so the reply to
+     * the command that armed the handoff still goes out. */
+    return ble_owner_cmd_allowed(true, owner_conn_bonded,
+                                 bt_conn_get_security(ble_ctx.conn) >=
+                                     BT_SECURITY_L2,
+                                 false);
+}
+
 /* Connection callbacks */
 static void connected(struct bt_conn *conn, uint8_t err)
 {
@@ -568,6 +1072,7 @@ static void connected(struct bt_conn *conn, uint8_t err)
 
     bt_addr_le_to_str(bt_conn_get_dst(conn), addr, sizeof(addr));
     ble_ctx.conn = bt_conn_ref(conn);
+    ble_conn_gen_bump();
     mtu_exchanged = false;
 
     /* Update transport layer with new connection */
@@ -581,12 +1086,16 @@ static void connected(struct bt_conn *conn, uint8_t err)
         LOG_DBG("BLE transport: waiting for CCC");
     }
 
-    /* Check whether this is a known bonded device or a new one */
-    int bond_count = 0;
-    bt_foreach_bond(BT_ID_DEFAULT, count_bond_cb, &bond_count);
-    prev_bond_count = bond_count;
+    /* Snapshot the bonded peers seen at connect time and check whether this
+     * peer is one of them (address-based, not bond-count based). */
+    owner_conn_bonded = false;
+    ble_bond_snapshot_reset(&pairing_bond_snapshot);
+    bt_foreach_bond(BT_ID_DEFAULT, bond_snapshot_cb, &pairing_bond_snapshot);
+    bond_addr_pack(bt_conn_get_dst(conn), pairing_peer_addr);
 
-    if (bond_count > 0) {
+    if (ble_bond_snapshot_contains(&pairing_bond_snapshot,
+                                   pairing_peer_addr)) {
+        owner_conn_bonded = true;
         LOG_INF("conn: %s (bonded)", addr);
         /* Already bonded: notify display immediately (no pairing_complete
          * callback will fire for re-encryption of an existing bond). */
@@ -621,9 +1130,11 @@ static void disconnected(struct bt_conn *conn, uint8_t reason)
         bt_addr_le_to_str(bt_conn_get_dst(conn), addr, sizeof(addr));
         bt_conn_unref(ble_ctx.conn);
         ble_ctx.conn = NULL;
+        ble_conn_gen_bump();
         ble_ctx.notify_enabled = false;
         ble_ctx.file_data_notify_enabled = false;
         ble_ctx.audio_vis_notify_enabled = false;
+        owner_conn_bonded = false;
         rtc_params_active = false;
 
         /* Cancel security timeout */
@@ -632,6 +1143,11 @@ static void disconnected(struct bt_conn *conn, uint8_t reason)
         k_work_cancel_delayable(&adv_timeout_work);
 
         LOG_INF("disc: %s r=0x%02x", addr, reason);
+
+        owner_prearm_cancel();
+
+        /* Any commands queued on the old BLE link must not execute later. */
+        at_server_invalidate_pending();
 
         /* Clear transport layer */
         transport_ble_update_connection(NULL, false);
@@ -679,36 +1195,30 @@ static void security_changed(struct bt_conn *conn, bt_security_t level,
          * calling it would erase any *other* valid local bonds.
          * Just disconnect; the phone will re-pair on the next connection.
          */
-        LOG_WRN("stale bond: %s", addr);
+        (void)0;
         bt_conn_disconnect(conn, BT_HCI_ERR_PIN_OR_KEY_MISSING);
         return;
     }
 
     if (err == BT_SECURITY_ERR_AUTH_REQUIREMENT) {
-        /* Re-encryption failed. This typically happens when:
-         * - The phone deleted the bond but we still have it locally
-         * - We try to re-encrypt using the old key, but the phone rejects it
-         * Solution: Delete our stale bond and allow re-pairing
-         */
-        LOG_WRN("re-enc fail: %s", addr);
-        int unpair_err = bt_unpair(BT_ID_DEFAULT, bt_conn_get_dst(conn));
-        if (unpair_err) {
-            LOG_WRN("bt_unpair failed: %d", unpair_err);
-        }
+        /* Re-encryption failed: most often the phone deleted the bond while
+         * we still hold it. A single failed re-encryption must NOT delete
+         * the owner's legitimate keys (a wrong or racing peer could
+         * otherwise evict the owner). Just disconnect; an explicit
+         * AT+PAIR=reset clears the bond when the user intends to. */
+        (void)0;
         bt_conn_disconnect(conn, BT_HCI_ERR_AUTH_FAIL);
         return;
     }
 
     if (err) {
-        LOG_WRN("sec fail: %s lv=%d err=%d",
-                addr, level, err);
+        (void)0;
         bt_conn_disconnect(conn, BT_HCI_ERR_AUTH_FAIL);
         return;
     }
 
     if (level < BT_SECURITY_L2) {
-        LOG_WRN("sec low: %s lv=%d",
-                addr, level);
+        (void)0;
         bt_conn_disconnect(conn, BT_HCI_ERR_AUTH_FAIL);
         return;
     }
@@ -726,8 +1236,82 @@ static void pairing_confirm(struct bt_conn *conn)
 	bt_conn_auth_pairing_confirm(conn);
 }
 
+static void pairing_cancel(struct bt_conn *conn)
+{
+	ARG_UNUSED(conn);
+}
+
+#if IS_ENABLED(CONFIG_BT_SMP_APP_PAIRING_ACCEPT)
+/* Runs in SMP before pairing response/key exchange and before the stack's
+ * bt_keys_store(). Persist the new-owner marker first; on write failure
+ * reject pairing so no new bond can be stored without the marker. */
+static enum bt_security_err pairing_accept(
+    struct bt_conn *conn, const struct bt_conn_pairing_feat *const feat)
+{
+    uint8_t peer_addr[BLE_BOND_ADDR_LEN];
+    struct ble_pairing_action act;
+
+    if (conn == NULL) {
+        return BT_SECURITY_ERR_UNSPECIFIED;
+    }
+#if IS_ENABLED(CONFIG_BT_BONDING_REQUIRED)
+    /* auth_req bit 0 = Bonding_Flags (Core Spec Vol 3 Part H 3.6.1). */
+    if (feat == NULL ||
+        !ble_pairing_accept_allowed((feat->auth_req & 0x01U) != 0U)) {
+        return BT_SECURITY_ERR_UNSPECIFIED;
+    }
+#else
+    ARG_UNUSED(feat);
+#endif
+    bond_addr_pack(bt_conn_get_dst(conn), peer_addr);
+    /* Snapshot the persisted key state BEFORE SMP stores the new keys. A
+     * read error fails the pairing closed (cannot prove the write later). */
+    {
+        struct ble_key_state pre = ble_persisted_key_state(bt_conn_get_dst(conn));
+
+        if (pre.state < 0) {
+            (void)0;
+            return BT_SECURITY_ERR_UNSPECIFIED;
+        }
+        pairing_pre_key_present = pre.state > 0;
+        pairing_pre_key_len = pre.len;
+        pairing_pre_key_hash = pre.hash;
+        memcpy(pairing_pre_key_addr, peer_addr, BLE_BOND_ADDR_LEN);
+        pairing_pre_key_valid = true;
+    }
+    ble_bond_pairing_action(&pairing_bond_snapshot, peer_addr, true, &act);
+    if (!act.clear_sta_credentials && !act.regenerate_ap_password) {
+        return BT_SECURITY_ERR_SUCCESS;
+    }
+    if (owner_prearm_active) {
+        return BT_SECURITY_ERR_SUCCESS;
+    }
+
+    bool prior_pending = config_owner_reset_pending();
+    bool resume_udp = wifi_udp_is_running();
+    uint32_t gen = 0U;
+    int err = config_owner_reset_prearm_gen(&gen);
+
+    if (err != 0) {
+        (void)0;
+        return BT_SECURITY_ERR_PAIR_NOT_ALLOWED;
+    }
+    owner_prearm_active = true;
+    owner_prearm_clean = !prior_pending;
+    owner_prearm_resume_udp = resume_udp;
+    owner_prearm_gen = gen;
+    at_server_invalidate_pending();
+    wifi_udp_invalidate_requests();
+    return BT_SECURITY_ERR_SUCCESS;
+}
+#endif
+
 static struct bt_conn_auth_cb auth_callbacks = {
+    .cancel = pairing_cancel,
     .pairing_confirm = pairing_confirm,
+#if IS_ENABLED(CONFIG_BT_SMP_APP_PAIRING_ACCEPT)
+    .pairing_accept = pairing_accept,
+#endif
 };
 
 /* Pairing info callbacks */
@@ -738,24 +1322,126 @@ static void pairing_complete(struct bt_conn *conn, bool bonded)
     bt_addr_le_to_str(bt_conn_get_dst(conn), addr, sizeof(addr));
     LOG_INF("paired: %s b=%d", addr, bonded);
 
+    uint8_t peer_addr[BLE_BOND_ADDR_LEN];
+    struct ble_pairing_action act;
+    struct ble_pair_complete_plan plan;
+    bool marker_write_ok = true;
+    bool prearmed = owner_prearm_active ||
+                    config_owner_reset_active();
+    uint32_t pair_gen = owner_prearm_active ? owner_prearm_gen : 0U;
+
+    bond_addr_pack(bt_conn_get_dst(conn), peer_addr);
+    ble_bond_pairing_action(&pairing_bond_snapshot, peer_addr, bonded, &act);
+    bool new_peer = act.clear_sta_credentials ||
+                    act.regenerate_ap_password;
+
+    /* SMP ignores bt_keys_store's return value: independently verify the
+     * persisted key record (and the generic save result) before granting
+     * owner rights. Any failure fails closed: no owner flag, no handoff
+     * acceptance, unpair and disconnect. */
+    int save_rc = -EIO;
+    bool key_persisted = false;
     if (bonded) {
-        LOG_INF("saving bond keys");
-        int err = settings_save();
-        if (err) {
-            LOG_WRN("settings_save after pairing failed: %d", err);
-        } else {
-            LOG_INF("keys saved");
+        for (int i = 0; i < 3; i++) {
+            save_rc = settings_save();
+            if (save_rc == 0) {
+                break;
+            }
         }
+        struct ble_key_state ks = ble_persisted_key_state(bt_conn_get_dst(conn));
+        bool pre_valid = pairing_pre_key_valid &&
+                         memcmp(pairing_pre_key_addr, peer_addr,
+                                BLE_BOND_ADDR_LEN) == 0;
 
-        /* Check if this is a new device (bond count increased) */
-        int new_bond_count = 0;
-        bt_foreach_bond(BT_ID_DEFAULT, count_bond_cb, &new_bond_count);
-        if (new_bond_count != prev_bond_count) {
-            config_generate_wifi_password();
+        key_persisted = ble_key_write_proved(
+            ks.state, ks.len, ks.hash, pre_valid && pairing_pre_key_present,
+            pairing_pre_key_len, pairing_pre_key_hash);
+        pairing_pre_key_valid = false;
+        if (ks.state < 0) {
+            (void)0;
         }
-
-        display_post_event(UI_EVENT_BONDED);
     }
+    bool persist_ok = ble_pairing_persist_ok(bonded, save_rc, key_persisted);
+
+    if (bonded && !persist_ok) {
+        (void)0;
+        owner_conn_bonded = false;
+        at_server_invalidate_pending();
+        wifi_udp_block();
+        (void)bt_unpair(BT_ID_DEFAULT, bt_conn_get_dst(conn));
+        int del_rc = ble_delete_persisted_key(bt_conn_get_dst(conn));
+        pairing_pre_key_valid = false;
+        owner_prearm_active = false;
+        owner_prearm_clean = false;
+        owner_prearm_resume_udp = false;
+        owner_prearm_gen = 0;
+        if (del_rc != 0) {
+            (void)0;
+        }
+        if (new_peer && (prearmed || marker_write_ok || del_rc != 0)) {
+            /* The new-owner marker is persisted, or a persisted key could
+             * not be proven deleted: keep the gate closed and finish the
+             * credential cleanup fail-closed. */
+            owner_handoff_kick();
+        }
+        bt_conn_disconnect(conn, BT_HCI_ERR_AUTH_FAIL);
+        return;
+    }
+
+    if (bonded && new_peer) {
+        int brc = config_owner_reset_begin_gen(&pair_gen);
+
+        marker_write_ok = (brc == 0);
+    }
+    ble_pair_complete_policy(bonded, new_peer, marker_write_ok, prearmed,
+                             &plan);
+
+    if (!plan.accept_connection) {
+        owner_conn_bonded = false;
+        owner_prearm_active = false;
+        owner_prearm_clean = false;
+        owner_prearm_resume_udp = false;
+        at_server_invalidate_pending();
+        wifi_udp_block();
+        if (bonded && !marker_write_ok) {
+            (void)0;
+            (void)bt_unpair(BT_ID_DEFAULT, bt_conn_get_dst(conn));
+            int del_rc = ble_delete_persisted_key(bt_conn_get_dst(conn));
+
+            if (del_rc != 0) {
+                (void)0;
+                owner_handoff_kick();
+            }
+        }
+        if (!bonded) {
+            LOG_ERR("pairing completed without bond");
+        }
+        if (plan.schedule_handoff) {
+            /* Fail closed: keep the persisted txn/marker and finish cleanup. */
+            owner_handoff_kick();
+        }
+        bt_conn_disconnect(conn, BT_HCI_ERR_AUTH_FAIL);
+        return;
+    }
+
+    owner_conn_bonded = plan.owner_conn_valid;
+    if (plan.clear_sta_credentials || plan.regenerate_ap_password) {
+        owner_prearm_active = false;
+        owner_prearm_clean = false;
+        owner_prearm_resume_udp = false;
+        owner_prearm_gen = 0;
+        at_server_invalidate_pending();
+        wifi_udp_block();
+    } else if (!plan.keep_marker) {
+        owner_prearm_cancel();
+    } else if (prearmed) {
+        owner_handoff_kick();
+    }
+
+    if (plan.schedule_handoff) {
+        owner_handoff_kick();
+    }
+    display_post_event(UI_EVENT_BONDED);
 }
 
 static void pairing_failed(struct bt_conn *conn, enum bt_security_err reason)
@@ -763,7 +1449,8 @@ static void pairing_failed(struct bt_conn *conn, enum bt_security_err reason)
     char addr[BT_ADDR_LE_STR_LEN];
 
     bt_addr_le_to_str(bt_conn_get_dst(conn), addr, sizeof(addr));
-    LOG_WRN("pair fail: %s r=%d", addr, reason);
+    (void)0;
+    owner_prearm_cancel();
     bt_conn_disconnect(conn, BT_HCI_ERR_AUTH_FAIL);
 }
 
@@ -786,9 +1473,25 @@ static ssize_t cmd_recv_write(struct bt_conn *conn,
                               const void *buf, uint16_t len,
                               uint16_t offset, uint8_t flags)
 {
-    ARG_UNUSED(conn);
     ARG_UNUSED(attr);
     ARG_UNUSED(flags);
+
+    /* Only the current bonded owner at L2 (and no pending owner-reset
+     * handoff) may submit commands; check the connection identity here and
+     * again at the reply point. */
+    if (conn == NULL || conn != ble_ctx.conn || !owner_conn_bonded ||
+        bt_conn_get_security(conn) < BT_SECURITY_L2) {
+        return BT_GATT_ERR(BT_ATT_ERR_AUTHORIZATION);
+    }
+    if (config_owner_reset_active()) {
+        /* While a reset/handoff gate is active, the bonded owner may still
+         * drive only the minimal recovery set; at_server enforces the same
+         * allowlist again. Everything else stays locked. USB CDC remains
+         * the recovery channel when no bonded connection is up. */
+        if (!at_server_is_reset_recovery_cmd(buf, len)) {
+            return BT_GATT_ERR(BT_ATT_ERR_AUTHORIZATION);
+        }
+    }
 
     /* Ignore offset for now */
     if (offset != 0) {
@@ -825,7 +1528,6 @@ int ble_init(void)
     /* Set GAP device name (shown after connection) */
     err = bt_set_name(ble_ctx.device_name);
     if (err) {
-        LOG_ERR("bt_set_device_name failed: %d", err);
         return err;
     }
 
@@ -846,6 +1548,7 @@ int ble_init(void)
     sd[0].data = svc_uuid_bytes;
 
     /* Initialize work queues */
+    k_work_init_delayable(&owner_handoff_work, owner_handoff_work_handler);
     k_work_init_delayable(&security_timeout_work, security_timeout_handler);
     k_work_init_delayable(&security_request_work, security_request_handler);
     k_work_init_delayable(&mtu_work, mtu_work_handler);
@@ -856,14 +1559,19 @@ int ble_init(void)
     /* Register connection callbacks */
     bt_conn_cb_register(&conn_callbacks);
 
-    /* Register pairing/authentication callbacks */
-    bt_conn_auth_cb_register(&auth_callbacks);
-    bt_conn_auth_info_cb_register(&auth_info_callbacks);
+    /* Register pairing/authentication callbacks. A registration failure
+     * must abort BLE init rather than allow unprotected pairing without the
+     * pre-persist owner marker / completion handlers. */
+    int auth_err = bt_conn_auth_cb_register(&auth_callbacks);
+    int info_err = bt_conn_auth_info_cb_register(&auth_info_callbacks);
+
+    if (!owner_auth_registration_ready(auth_err, info_err)) {
+        return auth_err != 0 ? auth_err : info_err;
+    }
 
     /* Enable Bluetooth */
     err = bt_enable(NULL);
     if (err) {
-        LOG_ERR("bt_enable: %d", err);
         return err;
     }
 
@@ -879,12 +1587,8 @@ int ble_init(void)
     }
 
     /* Start advertising - always fast initially */
-    err = bt_le_adv_start(&adv_param_fast, ad, ARRAY_SIZE(ad), sd, ARRAY_SIZE(sd));
-    if (err) {
-        if (err != -EALREADY) {
-            LOG_ERR("adv start failed: %d", err);
-        }
-    }
+    (void)bt_le_adv_start(&adv_param_fast, ad, ARRAY_SIZE(ad),
+                          sd, ARRAY_SIZE(sd));
     /* And keep it on while no peer is connected (ADV_ENSURE_PERIOD). */
     k_work_reschedule(&adv_work, ADV_ENSURE_PERIOD);
 
@@ -914,38 +1618,51 @@ static atomic_t g_replies_waiting;
 
 int ble_send(const uint8_t *data, uint16_t len)
 {
-    int err;
+    int err = 0;
     uint16_t max_len;
     size_t offset = 0;
     int chunk_count = 0;
+    struct bt_conn *conn = ble_ctx.conn;
+    uint32_t gen;
 
-    if (!ble_ctx.conn || !ble_ctx.notify_enabled) {
+    if (!conn || !ble_ctx.notify_enabled) {
         return -ENOTCONN;
     }
+    /* Pin the original connection for the whole reply: a disconnect or
+     * reconnect while the chunks are sent must abort the reply and never
+     * write into the new peer. */
+    bt_conn_ref(conn);
+    gen = ble_conn_generation();
 
     /* Refresh inactivity timeout on outgoing data */
     ble_activity_refresh();
 
     /* MTU - 3 bytes ATT header = max notify payload */
-    max_len = bt_gatt_get_mtu(ble_ctx.conn) - 3;
+    max_len = bt_gatt_get_mtu(conn) - 3;
+    if (max_len == 0U || max_len > 512U) {
+        max_len = 20U;
+    }
 
     /* Split into chunks if needed */
     atomic_inc(&g_replies_waiting);
     while (offset < len)
     {
         size_t chunk_len = len - offset;
+
+        if (conn != ble_ctx.conn || gen != ble_conn_generation() ||
+            !ble_ctx.notify_enabled) {
+            err = -ENOTCONN;
+            break;
+        }
         if (chunk_len > max_len) {
             chunk_len = max_len;
         }
 
         /* Response Send characteristic value is at attrs[4] */
-        err = bt_gatt_notify(ble_ctx.conn, &clip_svc.attrs[4],
+        err = bt_gatt_notify(conn, &clip_svc.attrs[4],
                              data + offset, chunk_len);
         if (err) {
-            atomic_dec(&g_replies_waiting);
-            LOG_ERR("notify fail chunk %d off %u: %d",
-                    chunk_count, (uint32_t)offset, err);
-            return err;
+            break;
         }
 
         chunk_count++;
@@ -958,9 +1675,22 @@ int ble_send(const uint8_t *data, uint16_t len)
     }
 
     atomic_dec(&g_replies_waiting);
+    bt_conn_unref(conn);
+    if (err) {
+        return err;
+    }
     LOG_DBG("Sent %d chunks, total %u bytes", chunk_count, (uint32_t)len);
 
     return 0;
+}
+
+int ble_send_on_gen(uint32_t conn_gen, const uint8_t *data, uint16_t len)
+{
+    if (conn_gen == 0U || conn_gen != ble_conn_generation() ||
+        !ble_owner_command_allowed()) {
+        return -ENOTCONN;
+    }
+    return ble_send(data, len);
 }
 
 int ble_notify_state_change(const char *state, const char *session_id, int duration)
@@ -1030,11 +1760,9 @@ int ble_send_file_data(const uint8_t *data, uint16_t len)
     static int64_t last_log_time = 0;
 
     if (!ble_ctx.conn) {
-        LOG_ERR("BLE file: no conn");
         return -ENOTCONN;
     }
     if (!ble_ctx.file_data_notify_enabled) {
-        LOG_ERR("BLE file: notify off");
         return -ENOTCONN;
     }
 
@@ -1081,7 +1809,6 @@ int ble_send_file_data(const uint8_t *data, uint16_t len)
         }
 
         /* Fatal error or retries exhausted */
-        LOG_ERR("File notify failed: %d (retries: %d)", err, retry_count);
         return err;
 
     } while (retry_count < max_retries);
@@ -1174,9 +1901,56 @@ int ble_get_mac_str(char *buf, size_t len)
     return 0;
 }
 
+struct ble_bond_collect {
+    bt_addr_le_t addrs[CONFIG_BT_MAX_PAIRED];
+    uint8_t count;
+};
+
+static void bond_collect_cb(const struct bt_bond_info *info, void *user_data)
+{
+    struct ble_bond_collect *c = (struct ble_bond_collect *)user_data;
+
+    if (c->count < ARRAY_SIZE(c->addrs)) {
+        bt_addr_le_copy(&c->addrs[c->count], &info->addr);
+        c->count++;
+    }
+}
+
 int ble_clear_bonds(void)
 {
-    return bt_unpair(BT_ID_DEFAULT, NULL);
+    struct ble_bond_collect bonds;
+    int err;
+
+    at_server_invalidate_pending();
+    memset(&bonds, 0, sizeof(bonds));
+    bt_foreach_bond(BT_ID_DEFAULT, bond_collect_cb, &bonds);
+    err = bt_unpair(BT_ID_DEFAULT, NULL);
+    if (err != 0) {
+        (void)0;
+    }
+    /* Upstream bt_unpair ignores the settings delete error and clears RAM
+     * anyway; explicitly remove and verify every persisted key record. The
+     * known-address delete result is kept: a failed delete must fail this
+     * call (and the reset worker retries) instead of being discarded. */
+    int known_err = 0;
+
+    for (uint8_t i = 0; i < bonds.count; i++) {
+        int drc = ble_delete_persisted_key(&bonds.addrs[i]);
+
+        if (drc != 0 && known_err == 0) {
+            known_err = drc;
+        }
+    }
+    bool ram_gone = !ble_is_bonded();
+    int persist_rc = ble_persist_keys_gone();
+    if (known_err != 0) {
+        persist_rc = known_err;
+    }
+    if (!ble_unpair_persist_ok(ram_gone, persist_rc == 0)) {
+        (void)0;
+        return err != 0 ? err : (persist_rc != 0 ? persist_rc : -EIO);
+    }
+    return 0;
 }
 
 struct bt_conn *ble_get_connection(void)
@@ -1266,10 +2040,7 @@ void ble_adv_restart_fast(void)
     bt_le_adv_stop();
     int err = bt_le_adv_start(&adv_param_fast, ad, ARRAY_SIZE(ad),
 				      sd, ARRAY_SIZE(sd));
-    if (err && err != -EALREADY) {
-	LOG_ERR("fast adv restart failed: %d", err);
-    } else {
-	LOG_INF("fast adv (button)");
+    if (err == 0 || err == -EALREADY) {
 	is_fast_adv = true;
     }
 

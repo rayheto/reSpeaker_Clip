@@ -21,7 +21,7 @@
 #include "clip_usb_dfu.h"
 #include "display.h"
 
-LOG_MODULE_REGISTER(usb, LOG_LEVEL_WRN); /* flash budget: INF kept for battery/wifi/storage/button/audio/main */
+LOG_MODULE_REGISTER(usb, LOG_LEVEL_ERR); /* flash budget: INF kept for battery/wifi/storage/button/audio/main */
 
 /* USB device definition (Seeed VID 0x2886) */
 USBD_DEVICE_DEFINE(clip_usbd,
@@ -50,6 +50,7 @@ static const struct device *const cdc_dev =
 /* RX state */
 static uint8_t rx_line_buf[CONFIG_CLIP_AT_MAX_CMD_LEN];
 static uint16_t rx_line_pos;
+static bool rx_line_discard; /* overlong or NUL-containing line: drop to '\n' */
 
 static bool usb_active;
 static bool usb_vbus_present;
@@ -107,10 +108,19 @@ static void cdc_irq_handler(const struct device *dev, void *user_data)
 
 			if (recv > 0) {
 				if (byte == '\n') {
-					submit_rx_line(rx_line_pos);
+					if (!rx_line_discard) {
+						submit_rx_line(rx_line_pos);
+					}
 					rx_line_pos = 0;
+					rx_line_discard = false;
 				} else if (byte != '\r') {
-					if (rx_line_pos < sizeof(rx_line_buf) - 1) {
+					if (byte == '\0' ||
+					    rx_line_pos >= sizeof(rx_line_buf) - 1) {
+						/* Never truncate-execute an overlong or
+						 * NUL-containing line: drop to '\n'. */
+						rx_line_discard = true;
+						rx_line_pos = 0;
+					} else if (!rx_line_discard) {
 						rx_line_buf[rx_line_pos++] = byte;
 					}
 				}
@@ -169,7 +179,7 @@ int usb_cdc_init(void)
 	int err;
 
 	if (!device_is_ready(cdc_dev)) {
-		LOG_ERR("CDC ACM device not ready");
+		(void)0;
 		return -ENODEV;
 	}
 
@@ -182,27 +192,27 @@ int usb_cdc_init(void)
 	/* Add FS configuration */
 	err = usbd_add_configuration(&clip_usbd, USBD_SPEED_FS, &clip_fs_config);
 	if (err) {
-		LOG_ERR("add config: %d", err);
+		(void)0;
 		return err;
 	}
 
 	/* Register CDC ACM + MSC classes */
 	err = usbd_register_class(&clip_usbd, "cdc_acm_0", USBD_SPEED_FS, 1);
 	if (err) {
-		LOG_ERR("CDC class: %d", err);
+		(void)0;
 		return err;
 	}
 
 	err = usbd_register_class(&clip_usbd, "msc_0", USBD_SPEED_FS, 1);
 	if (err) {
-		LOG_ERR("MSC class: %d", err);
+		(void)0;
 		return err;
 	}
 
 	/* Initialize USB device */
 	err = usbd_init(&clip_usbd);
 	if (err) {
-		LOG_ERR("usbd init: %d", err);
+		(void)0;
 		return err;
 	}
 
@@ -251,13 +261,13 @@ int usb_cdc_enable(void)
 
 	int rc = storage_cleanup();
 	if (rc != 0) {
-		LOG_ERR("USB blocked: SD unmount failed (%d)", rc);
+		(void)0;
 		return -EBUSY;
 	}
 
 	int err = usbd_enable(&clip_usbd);
 	if (err) {
-		LOG_ERR("usbd enable: %d", err);
+		(void)0;
 		storage_remount();
 		return err;
 	}

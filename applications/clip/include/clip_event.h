@@ -52,6 +52,7 @@ enum clip_event_result {
 struct clip_event_result_info {
     enum clip_event_result result;
     int error_code;
+    uint32_t wifi_gen;   /* WiFi request generation issued by WIFI_ON/OFF */
 };
 
 /**
@@ -68,12 +69,31 @@ int clip_post_event(enum clip_event event);
  * @param rtc true for an RTC streaming session, false for normal recording
  */
 int clip_post_start_event(bool rtc);
+/* Post a STOP tagged with the RTC session generation that requested it;
+ * the dispatcher ignores it when a newer recording/RTC session is active. */
+int clip_post_stop_for(uint32_t rtc_gen);
 
 /**
  * @brief Post an event and wait for result (blocking, for AT commands)
  */
 int clip_post_event_sync(enum clip_event event,
                          struct clip_event_result_info *info);
+
+/* OFF reason codes carried in the event queue item. */
+#define CLIP_WIFI_OFF_REASON_USER      0U
+#define CLIP_WIFI_OFF_REASON_REVERT    1U
+#define CLIP_WIFI_OFF_REASON_IDLE      2U
+#define CLIP_WIFI_OFF_REASON_OTA       3U
+#define CLIP_WIFI_OFF_REASON_RESET     4U
+
+/* Post a synchronous WIFI_OFF with an explicit reason (reset forced OFF). */
+int clip_post_event_sync_reason(enum clip_event event, uint8_t reason,
+                                uint32_t gen,
+                                struct clip_event_result_info *info);
+/* Post an unattended-sync WIFI_ON carrying its reservation generation. */
+int clip_post_wifi_on_auto(uint32_t window_gen);
+/* Failure-revert OFF carrying the failed request generation. */
+int clip_post_wifi_off_revert(uint32_t failed_gen);
 
 /**
  * @brief Post a START event with its recording mode and wait for the result
@@ -100,6 +120,21 @@ enum clip_state clip_event_get_state(void);
  * the transition table.
  */
 bool clip_event_ota_in_progress(void);
+
+/**
+ * @brief True while a completed MCUmgr DFU image is pending reboot.
+ */
+bool clip_event_ota_pending(void);
+
+/**
+ * @brief True while an OTA-forced WiFi shutdown is still pending/failed.
+ */
+bool clip_event_ota_wifi_fence(void);
+
+/**
+ * @brief True when the OTA-forced WiFi shutdown reached a terminal failure.
+ */
+bool clip_event_ota_wifi_failed(void);
 
 /**
  * @brief Wake the dedicated shutdown thread (bypasses the event queue).

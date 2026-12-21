@@ -11,6 +11,8 @@
 #include <stdlib.h>
 
 #include "transfer.h"
+#include "clip_concurrency.h"
+#include "transfer_busy_policy.h"
 #include "storage.h"
 #include "transport.h"
 #include "clip.h"
@@ -18,7 +20,7 @@
 #include "audio.h"
 #include "display.h"
 
-LOG_MODULE_REGISTER(transfer, LOG_LEVEL_WRN); /* chatty transfer-progress logs */
+LOG_MODULE_REGISTER(transfer, LOG_LEVEL_ERR); /* ERR floor restored */
 
 /* Transfer thread stack - uses Kconfig value */
 K_THREAD_STACK_DEFINE(transfer_thread_stack, CONFIG_CLIP_TRANSFER_STACK_SIZE);
@@ -32,6 +34,14 @@ static k_tid_t transfer_thread_id;
 static K_SEM_DEFINE(transfer_trigger_sem, 0, 1);
 static K_SEM_DEFINE(transfer_idle_sem, 0, 1);
 static K_MUTEX_DEFINE(transfer_cleanup_mutex);
+/* Admission gate: started/generation and teardown holds (F1 / PLAN S2). */
+static K_MUTEX_DEFINE(transfer_admit_mutex);
+/* Serializes current_transfer.state transitions with generation capture and
+ * cancellation (validate + set cancel in the same critical section). */
+static K_MUTEX_DEFINE(transfer_state_mu);
+static struct clip_gate_state transfer_gate_state;
+static atomic_t transfer_thread_busy = ATOMIC_INIT(0);
+static atomic_t transfer_generation = ATOMIC_INIT(0);
 static volatile bool transfer_thread_running = false;
 static volatile bool transfer_thread_waiting = false;
 static volatile bool transfer_thread_ready = false;
@@ -40,9 +50,31 @@ static volatile bool transfer_thread_ready = false;
 static void transfer_thread_wait_idle(void)
 {
 	transfer_thread_waiting = true;
+	atomic_clear(&transfer_thread_busy);
 	k_sem_give(&transfer_idle_sem);
 	k_sem_take(&transfer_trigger_sem, K_FOREVER);
 	transfer_thread_waiting = false;
+	atomic_set(&transfer_thread_busy, 1);
+}
+
+static void transfer_admit_leave(void)
+{
+	k_mutex_lock(&transfer_admit_mutex, K_FOREVER);
+	clip_gate_leave(&transfer_gate_state);
+	k_mutex_unlock(&transfer_admit_mutex);
+}
+
+/* Admit one transfer start unless a teardown/storage hold is active. */
+static bool transfer_admit_enter(void)
+{
+	bool ok = false;
+
+	k_mutex_lock(&transfer_admit_mutex, K_FOREVER);
+	if (clip_gate_try_enter(&transfer_gate_state) == 0) {
+		ok = true;
+	}
+	k_mutex_unlock(&transfer_admit_mutex);
+	return ok;
 }
 
 /* Transfer state */
@@ -191,7 +223,7 @@ int transfer_init(void)
                                          CONFIG_CLIP_TRANSFER_THREAD_PRIORITY,
                                          0, K_NO_WAIT);
     if (transfer_thread_id == NULL) {
-        LOG_ERR("Failed to create transfer thread");
+        (void)0;
         transfer_thread_running = false;
         return -ENOMEM;
     }
@@ -200,7 +232,7 @@ int transfer_init(void)
 
     /* Wait for thread to reach idle state */
     if (k_sem_take(&transfer_idle_sem, K_SECONDS(1)) != 0) {
-        LOG_ERR("Transfer thread not ready after 1s");
+        (void)0;
         return -ETIMEDOUT;
     }
     /* Give back so transfer_start() can take it — thread is idle on trigger_sem */
@@ -209,7 +241,9 @@ int transfer_init(void)
     return 0;
 }
 
-int transfer_start(const char *session_id, const char *filename, struct transport *tp)
+int transfer_start_ex(const char *session_id, const char *filename,
+                      struct transport *tp, transfer_start_commit_fn cb,
+                      void *cb_arg)
 {
     int err;
 
@@ -222,36 +256,46 @@ int transfer_start(const char *session_id, const char *filename, struct transpor
     if (!tp) {
         tp = transport_get_active();
         if (!tp) {
-            LOG_ERR("No transport available for transfer");
             return -ENOTCONN;
         }
     }
 
-    /* Save the transport for this transfer session */
-    current_transport = tp;
-    LOG_INF("xfer tp=%d", tp->type);
-
     clip_cpu_boost_acquire();
+
+    /* Admission gate: a WiFi teardown / storage / reset hold blocks new
+     * transfer instances until released. */
+    if (!transfer_admit_enter()) {
+        clip_cpu_boost_release();
+        return -EBUSY;
+    }
 
     /* Busy/idempotent gate: 0 = re-issue of the running transfer
      * (answer OK), -EBUSY = other active transfer, -EALREADY = free. */
     int busy = transfer_busy_check(session_id, tp);
     if (busy != -EALREADY) {
         clip_cpu_boost_release();
+        transfer_admit_leave();
         return busy;
     }
+
+    /* Save the transport only after admission + busy checks passed (never
+     * overwrite the running transfer's transport on a rejected/re-issued
+     * command from another channel). */
+    current_transport = tp;
+    LOG_INF("xfer tp=%d", tp->type);
 
     /* Wait for transfer thread to be idle — this now only covers the
      * short window where a finished transfer is parking (state already
      * left TRANSMITTING). */
     if (k_sem_take(&transfer_idle_sem, K_SECONDS(3)) != 0) {
         clip_cpu_boost_release();
-        LOG_ERR("Transfer thread not idle after 3s");
+        transfer_admit_leave();
+        (void)0;
         return -ETIMEDOUT;
     }
 
     if (storage_ensure_mounted() != 0) {
-        LOG_ERR("SD card not mounted");
+        LOG_ERR("SD down");
         err = -ENODEV;
         goto fail;
     }
@@ -259,7 +303,7 @@ int transfer_start(const char *session_id, const char *filename, struct transpor
     /* Check if session exists */
     struct storage_session_info session_info;
     if (storage_get_session_info(session_id, &session_info) != 0) {
-        LOG_ERR("Session not found: %s", session_id);
+        (void)0;
         err = -ENOENT;
         goto fail;
     }
@@ -303,15 +347,15 @@ int transfer_start(const char *session_id, const char *filename, struct transpor
         transfer_file_open = false;
     }
 
-    /* Initialize transfer state */
+    /* Initialize transfer state (not yet TRANSMITTING: validation failures
+     * below must leave the transfer idle and the display untouched). */
+    bool state_set = false;
+
     memset(&current_transfer, 0, sizeof(current_transfer));
     memset(last_transferred_file, 0, sizeof(last_transferred_file));
     consecutive_file_errors = 0;
     chunk_count = 0;
-    current_transfer.state = TRANSFER_STATE_TRANSMITTING;
 
-    /* Show transfer icon on display immediately */
-    display_set_transferring(true);
     current_transfer.direction = TRANSFER_DIR_UPLOAD;
 
     strncpy(current_transfer.session_id, session_id, sizeof(current_transfer.session_id) - 1);
@@ -328,7 +372,7 @@ int transfer_start(const char *session_id, const char *filename, struct transpor
             goto fail;
         }
         if (fs_stat(filepath, &entry) != 0) {
-            LOG_ERR("File not found: %s", filepath);
+            (void)0;
             err = -ENOENT;
             goto fail;
         }
@@ -343,7 +387,7 @@ int transfer_start(const char *session_id, const char *filename, struct transpor
         struct storage_session_info session_info;
         err = storage_get_session_info(session_id, &session_info);
         if (err < 0) {
-            LOG_ERR("get session info: %d", err);
+            (void)0;
             goto fail;
         }
         current_transfer.total_files = session_info.file_count;
@@ -365,19 +409,56 @@ int transfer_start(const char *session_id, const char *filename, struct transpor
                 current_transfer.continuous ? "continuous" : "normal");
     }
 
+    /* All validation passed: commit TRANSMITTING + generation, then run the
+     * source-commit callback. A callback failure rolls back both. */
+    k_mutex_lock(&transfer_state_mu, K_FOREVER);
+    current_transfer.state = TRANSFER_STATE_TRANSMITTING;
+    atomic_inc(&transfer_generation);
+    k_mutex_unlock(&transfer_state_mu);
+    state_set = true;
+
+    /* Show transfer icon on display immediately */
+    display_set_transferring(true);
+
+    if (cb != NULL) {
+        int crc = cb(cb_arg);
+
+        if (crc != 0) {
+            err = crc;
+            goto fail;
+        }
+    }
+
     /* Start transfer thread */
     transfer_thread_running = true;
     k_sem_give(&transfer_trigger_sem);
+    transfer_admit_leave();
 
     return 0;
 
 fail:
+    if (state_set) {
+        k_mutex_lock(&transfer_state_mu, K_FOREVER);
+        if (current_transfer.state == TRANSFER_STATE_TRANSMITTING) {
+            current_transfer.state = TRANSFER_STATE_IDLE;
+        }
+        k_mutex_unlock(&transfer_state_mu);
+        display_set_transferring(false);
+    }
+    transfer_admit_leave();
     clip_cpu_boost_release();
     k_sem_give(&transfer_trigger_sem);  /* Release thread from idle */
     return err;
 }
 
-int transfer_resume_from(const char *session_id, const char *start_file, struct transport *tp)
+int transfer_start(const char *session_id, const char *filename, struct transport *tp)
+{
+    return transfer_start_ex(session_id, filename, tp, NULL, NULL);
+}
+
+int transfer_resume_from_ex(const char *session_id, const char *start_file,
+                            struct transport *tp,
+                            transfer_start_commit_fn cb, void *cb_arg)
 {
     int err;
 
@@ -390,29 +471,37 @@ int transfer_resume_from(const char *session_id, const char *start_file, struct 
     if (!tp) {
         tp = transport_get_active();
         if (!tp) {
-            LOG_ERR("No transport available for transfer");
             return -ENOTCONN;
         }
     }
 
-    /* Save the transport for this transfer session */
-    current_transport = tp;
-    LOG_INF("xfer tp=%d", tp->type);
-
     clip_cpu_boost_acquire();
+
+    if (!transfer_admit_enter()) {
+        clip_cpu_boost_release();
+        return -EBUSY;
+    }
 
     /* Busy/idempotent gate: 0 = re-issue of the running transfer
      * (answer OK), -EBUSY = other active transfer, -EALREADY = free. */
     int busy = transfer_busy_check(session_id, tp);
     if (busy != -EALREADY) {
         clip_cpu_boost_release();
+        transfer_admit_leave();
         return busy;
     }
+
+    /* Save the transport only after admission + busy checks passed (never
+     * overwrite the running transfer's transport on a rejected/re-issued
+     * command from another channel). */
+    current_transport = tp;
+    LOG_INF("xfer tp=%d", tp->type);
 
     /* Wait for transfer thread to be idle — short park window only. */
     if (k_sem_take(&transfer_idle_sem, K_SECONDS(3)) != 0) {
         clip_cpu_boost_release();
-        LOG_ERR("Transfer thread not idle after 3s");
+        transfer_admit_leave();
+        (void)0;
         return -ETIMEDOUT;
     }
 
@@ -422,14 +511,14 @@ int transfer_resume_from(const char *session_id, const char *start_file, struct 
     }
 
     if (storage_ensure_mounted() != 0) {
-        LOG_ERR("SD card not mounted");
+        (void)0;
         err = -ENODEV;
         goto fail;
     }
 
     struct storage_session_info tmp_info;
     if (storage_get_session_info(session_id, &tmp_info) != 0) {
-        LOG_ERR("Session not found: %s", session_id);
+        (void)0;
         err = -ENOENT;
         goto fail;
     }
@@ -451,11 +540,13 @@ int transfer_resume_from(const char *session_id, const char *start_file, struct 
         transfer_file_open = false;
     }
 
-    /* Initialize transfer state */
+    /* Initialize transfer state (TRANSMITTING is committed only after all
+     * validation below succeeds; a failure leaves the transfer idle). */
+    bool state_set = false;
+
     memset(&current_transfer, 0, sizeof(current_transfer));
     consecutive_file_errors = 0;
     chunk_count = 0;
-    current_transfer.state = TRANSFER_STATE_TRANSMITTING;
     current_transfer.direction = TRANSFER_DIR_UPLOAD;
     strncpy(current_transfer.session_id, session_id, sizeof(current_transfer.session_id) - 1);
 
@@ -463,7 +554,7 @@ int transfer_resume_from(const char *session_id, const char *start_file, struct 
     struct storage_session_info session_info;
     err = storage_get_session_info(session_id, &session_info);
     if (err < 0) {
-        LOG_ERR("get session info: %d", err);
+        (void)0;
         goto fail;
     }
 
@@ -491,31 +582,69 @@ int transfer_resume_from(const char *session_id, const char *start_file, struct 
         current_transfer.file_index = 0;
     }
 
+    /* All validation passed: commit TRANSMITTING + generation, then run the
+     * source-commit callback. A callback failure rolls back both. */
+    k_mutex_lock(&transfer_state_mu, K_FOREVER);
+    current_transfer.state = TRANSFER_STATE_TRANSMITTING;
+    atomic_inc(&transfer_generation);
+    k_mutex_unlock(&transfer_state_mu);
+    state_set = true;
+
+    /* Show transfer icon on display immediately */
+    display_set_transferring(true);
+
+    if (cb != NULL) {
+        int crc = cb(cb_arg);
+
+        if (crc != 0) {
+            err = crc;
+            goto fail;
+        }
+    }
+
     /* Start transfer thread */
     transfer_thread_running = true;
     k_sem_give(&transfer_trigger_sem);
+    transfer_admit_leave();
 
     return 0;
 
 fail:
+    if (state_set) {
+        k_mutex_lock(&transfer_state_mu, K_FOREVER);
+        if (current_transfer.state == TRANSFER_STATE_TRANSMITTING) {
+            current_transfer.state = TRANSFER_STATE_IDLE;
+        }
+        k_mutex_unlock(&transfer_state_mu);
+        display_set_transferring(false);
+    }
+    transfer_admit_leave();
     clip_cpu_boost_release();
     k_sem_give(&transfer_trigger_sem);  /* Release thread from idle */
     return err;
 }
 
+int transfer_resume_from(const char *session_id, const char *start_file,
+                         struct transport *tp)
+{
+    return transfer_resume_from_ex(session_id, start_file, tp, NULL, NULL);
+}
+
 int transfer_cancel(void)
 {
-    if (!transfer_is_active()) {
+    k_mutex_lock(&transfer_state_mu, K_FOREVER);
+    if (current_transfer.state != TRANSFER_STATE_TRANSMITTING &&
+        current_transfer.state != TRANSFER_STATE_PAUSED) {
+        k_mutex_unlock(&transfer_state_mu);
         return -EINVAL;
     }
-
     LOG_INF("xfer canceled");
     atomic_set(&transfer_cancel_requested, 1);
     atomic_set(&transfer_pause_requested, 0);
     /* Mark inactive immediately so a subsequent AT+DOWNLOAD right after a BLE
      * drop isn't rejected as "already in progress" while the thread winds down. */
     current_transfer.state = TRANSFER_STATE_ERROR;
-
+    k_mutex_unlock(&transfer_state_mu);
     return 0;
 }
 
@@ -532,8 +661,124 @@ int transfer_get_progress(struct transfer_info *info)
 
 bool transfer_is_active(void)
 {
-    return (current_transfer.state == TRANSFER_STATE_TRANSMITTING ||
-            current_transfer.state == TRANSFER_STATE_PAUSED);
+    bool active;
+
+    k_mutex_lock(&transfer_state_mu, K_FOREVER);
+    active = (current_transfer.state == TRANSFER_STATE_TRANSMITTING ||
+              current_transfer.state == TRANSFER_STATE_PAUSED);
+    k_mutex_unlock(&transfer_state_mu);
+    return active;
+}
+
+bool transfer_udp_active(void)
+{
+    bool active;
+    uint8_t type = 0U;
+
+    k_mutex_lock(&transfer_state_mu, K_FOREVER);
+    active = (current_transfer.state == TRANSFER_STATE_TRANSMITTING ||
+              current_transfer.state == TRANSFER_STATE_PAUSED);
+    if (active && current_transport != NULL) {
+        type = current_transport->type;
+    }
+    k_mutex_unlock(&transfer_state_mu);
+    return active && type == TRANSPORT_TYPE_UDP;
+}
+
+bool transfer_is_busy(void)
+{
+    bool idle;
+
+    k_mutex_lock(&transfer_admit_mutex, K_FOREVER);
+    idle = clip_gate_is_idle(&transfer_gate_state,
+                             transfer_is_active() ||
+                             atomic_get(&transfer_thread_busy) != 0);
+    k_mutex_unlock(&transfer_admit_mutex);
+    return !idle;
+}
+
+uint32_t transfer_get_generation(void)
+{
+    return (uint32_t)atomic_get(&transfer_generation);
+}
+
+bool transfer_stream_sendable(uint32_t transfer_gen)
+{
+    bool sendable;
+    uint8_t state;
+
+    /* Non-file (RTC) streams are not tied to a transfer generation. */
+    if (transfer_gen == 0U) {
+        return true;
+    }
+    k_mutex_lock(&transfer_state_mu, K_FOREVER);
+    state = current_transfer.state;
+    sendable = udp_stream_transfer_gen_ok(
+        transfer_gen, (uint32_t)atomic_get(&transfer_generation),
+        state == TRANSFER_STATE_TRANSMITTING ||
+            state == TRANSFER_STATE_PAUSED,
+        state == TRANSFER_STATE_COMPLETED ||
+            state == TRANSFER_STATE_ERROR);
+    k_mutex_unlock(&transfer_state_mu);
+    return sendable;
+}
+
+bool transfer_cancel_if_generation(uint32_t gen)
+{
+    bool canceled = false;
+
+    if (gen == 0U) {
+        return false;
+    }
+    /* Validate generation + active state and mark canceled in ONE critical
+     * section so a newer transfer instance can never be touched. */
+    k_mutex_lock(&transfer_state_mu, K_FOREVER);
+    if ((uint32_t)atomic_get(&transfer_generation) == gen &&
+        (current_transfer.state == TRANSFER_STATE_TRANSMITTING ||
+         current_transfer.state == TRANSFER_STATE_PAUSED)) {
+        LOG_INF("xfer canceled");
+        atomic_set(&transfer_cancel_requested, 1);
+        atomic_set(&transfer_pause_requested, 0);
+        current_transfer.state = TRANSFER_STATE_ERROR;
+        canceled = true;
+    }
+    k_mutex_unlock(&transfer_state_mu);
+    return canceled;
+}
+
+void transfer_acquire_hold(uint32_t owner)
+{
+    if (owner == 0U) {
+        return;
+    }
+    k_mutex_lock(&transfer_admit_mutex, K_FOREVER);
+    clip_gate_hold_add(&transfer_gate_state, owner);
+    k_mutex_unlock(&transfer_admit_mutex);
+}
+
+bool transfer_try_hold_quiescent(uint32_t owner)
+{
+    bool ok;
+
+    if (owner == 0U) {
+        return false;
+    }
+    k_mutex_lock(&transfer_admit_mutex, K_FOREVER);
+    ok = clip_gate_try_hold_quiescent(&transfer_gate_state, owner,
+                                      transfer_is_active() ||
+                                      atomic_get(&transfer_thread_busy) != 0);
+    k_mutex_unlock(&transfer_admit_mutex);
+    return ok;
+}
+
+void transfer_release_hold(uint32_t owner)
+{
+    if (owner == 0U) {
+        return;
+    }
+    k_mutex_lock(&transfer_admit_mutex, K_FOREVER);
+    clip_gate_hold_release(&transfer_gate_state, owner);
+    k_mutex_unlock(&transfer_admit_mutex);
 }
 
 enum transfer_state transfer_get_state(void)
@@ -603,7 +848,6 @@ int transfer_set_synced_files(const char *session_id, uint32_t count)
             storage_session_json_unlock();
             return 0;
         }
-        LOG_ERR("open session.json: %d", ret);
         storage_session_json_unlock();
         return ret;
     }
@@ -612,12 +856,10 @@ int transfer_set_synced_files(const char *session_id, uint32_t count)
     fs_close(&file);
 
     if (bytes_read < 0) {
-        LOG_ERR("read session.json: %zd", bytes_read);
         storage_session_json_unlock();
         return bytes_read;
     }
     if (bytes_read >= (ssize_t)(sizeof(json_buf) - 64)) {
-        LOG_ERR("session.json too large (%zd bytes)", bytes_read);
         storage_session_json_unlock();
         return -ENOMEM;
     }
@@ -637,7 +879,6 @@ int transfer_set_synced_files(const char *session_id, uint32_t count)
                 /* Check if there's room for the insertion */
                 size_t tail_len = strlen(p + 1);
                 if ((size_t)(p - json_buf) + 1 + insert_len + tail_len + 1 > sizeof(json_buf)) {
-                    LOG_ERR("session.json: no room for synced field");
                     storage_session_json_unlock();
                     return -ENOMEM;
                 }
@@ -684,7 +925,6 @@ int transfer_set_synced_files(const char *session_id, uint32_t count)
             storage_session_json_unlock();
             return 0;
         }
-        LOG_ERR("session.json open(write) %d", ret);
         storage_session_json_unlock();
         return ret;
     }
@@ -693,7 +933,6 @@ int transfer_set_synced_files(const char *session_id, uint32_t count)
     fs_close(&file);
 
     if (bytes_written < 0) {
-        LOG_ERR("write session.json: %zd", bytes_written);
         storage_session_json_unlock();
         return bytes_written;
     }
@@ -793,10 +1032,10 @@ process_next_file:
                 } else {
                     /* Non-ENOENT error */
                     consecutive_file_errors++;
-                    LOG_ERR("xfer err: %d (consec: %d)", ret, consecutive_file_errors);
+                    (void)0;
 
                     if (consecutive_file_errors > 10) {
-                        LOG_ERR("too many file errors, abort");
+                        (void)0;
                         current_transfer.state = TRANSFER_STATE_ERROR;
                         send_transfer_complete_once(current_transfer.session_id,
                                                      (int)current_transfer.synced_files);
@@ -933,7 +1172,7 @@ process_next_file:
                         }
 
                         if (!file_ok) {
-                            LOG_ERR("retransmit fail after %d retries", file_retry);
+                            (void)0;
                             fs_close(&transfer_file);
                             transfer_file_open = false;
                             current_transfer.state = TRANSFER_STATE_ERROR;
@@ -946,7 +1185,7 @@ process_next_file:
                         LOG_INF("retransmit OK attempt %d", file_retry + 1);
                     } else if (file_ret < 0) {
                         /* -ETIMEDOUT or other error */
-                        LOG_ERR("FILE_END failed: %d", file_ret);
+                        (void)0;
                         fs_close(&transfer_file);
                         transfer_file_open = false;
                         current_transfer.state = TRANSFER_STATE_ERROR;
@@ -980,7 +1219,7 @@ process_next_file:
                     break;
                 } else {
                     /* Any other error (e.g. -ETIMEDOUT): close file and exit transfer */
-                    LOG_ERR("send err: %d, abort", ret);
+                    (void)0;
                     if (transfer_file_open) {
                         fs_close(&transfer_file);
                         transfer_file_open = false;
@@ -1170,7 +1409,7 @@ wait_for_write:
 open_file:
     /* Verify file exists and get size */
     if (fs_stat(filepath, &entry) != 0) {
-        LOG_WRN("File not found: %s", filepath);
+        LOG_WRN("no file %s", filepath);
         current_transfer.current_file[0] = '\0';
         return -ENOENT;
     }
@@ -1189,7 +1428,7 @@ open_file:
     fs_file_t_init(&transfer_file);
     ret = fs_open(&transfer_file, filepath, FS_O_READ);
     if (ret != 0) {
-        LOG_ERR("File open failed: %s (%d)", filepath, ret);
+        (void)0;
         current_transfer.current_file[0] = '\0';
         return ret;
     }
@@ -1226,12 +1465,10 @@ static int transfer_send_chunk(void)
     int64_t t0, t_read, t_send;
 
     if (!transfer_file_open) {
-        LOG_ERR("File not open!");
         return -EIO;
     }
 
     if (!current_transport || !current_transport->ops || !current_transport->ops->send_file_data) {
-        LOG_ERR("No transport available for sending");
         return -ENOTCONN;
     }
 
@@ -1241,7 +1478,7 @@ static int transfer_send_chunk(void)
     t_read = k_uptime_get() - t0;
 
     if (bytes_read < 0) {
-        LOG_ERR("File read error: %zd", bytes_read);
+        (void)0;
         return bytes_read;
     }
 
@@ -1257,7 +1494,7 @@ static int transfer_send_chunk(void)
     t_send = k_uptime_get() - t0;
 
     if (ret < 0) {
-        LOG_ERR("Transport send error: %d", ret);
+        (void)0;
         return ret;
     }
 
@@ -1327,8 +1564,25 @@ static void send_transfer_complete_once(const char *session_id, int file_count)
 		transfer_set_synced_files(session_id, current_transfer.synced_files);
 	}
 
-	if (current_transport && current_transport->ops && current_transport->ops->send_transfer_done) {
-		current_transport->ops->send_transfer_done(session_id, file_count);
+	int drc = -ENOTCONN;
+
+	/* Check the transport result: the state is COMPLETED/ERROR here (winding
+	 * down), which the UDP stream check explicitly allows for this transfer
+	 * generation. A negative sendto error means nothing left the socket, so
+	 * retry once; a short/positive byte count is success. */
+	if (current_transport && current_transport->ops &&
+	    current_transport->ops->send_transfer_done) {
+		for (int attempt = 0; attempt < 2; attempt++) {
+			drc = current_transport->ops->send_transfer_done(
+				session_id, file_count);
+			if (drc >= 0) {
+				break;
+			}
+			k_msleep(10);
+		}
+	}
+	if (drc < 0) {
+		LOG_WRN("transfer_done send failed: %d", drc);
 	}
 
 	LOG_INF("xfer done: %s files=%d", session_id, file_count);

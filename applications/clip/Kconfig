@@ -173,7 +173,7 @@ config CLIP_HAPTIC_MOTOR_GPIO_PIN
 
 config CLIP_AT_SERVER_QUEUE_SIZE
 	int "AT command queue size"
-	default 10
+	default 6
 
 config CLIP_AT_SERVER_STACK_SIZE
 	int "AT server thread stack size"
@@ -442,6 +442,37 @@ config CLIP_STA_PS_TIMEOUT_MS
 	  station stays awake this long so replies and bulk transfers keep
 	  flowing. 0 disables power save (worst case for BLE).
 
+config CLIP_WIFI_STA_CONNECT_TIMEOUT_S
+	int "STA association attempt timeout (s)"
+	default 20
+	range 5 60
+	help
+	  Per-association local worker deadline, strictly below the NCS
+	  supplicant's own (timeout + 1 s poll). Startup performs at most two
+	  associations (WIFI_STA_CONNECT_MAX_ATTEMPTS). A wrong password or
+	  absent AP is terminal at once.
+
+config CLIP_WIFI_STA_DHCP_TIMEOUT_S
+	int "STA DHCP lease timeout after association (s)"
+	default 15
+	range 3 60
+	help
+	  How long the worker waits for a router DHCP lease once associated.
+	  The initial DHCP discover delay is capped by
+	  CONFIG_NET_DHCPV4_INITIAL_DELAY_MAX=2 so the lease normally arrives
+	  well inside this window.
+
+config CLIP_WIFI_STA_RECONNECT_MAX
+	int "Foreground STA reconnect rounds after an unexpected link loss"
+	default 3
+	range 1 8
+	help
+	  After the router drops an active STA session the worker retries in
+	  the foreground with the 2 s / 5 s / 10 s back-off sequence, one
+	  association per round. When all rounds fail the session is torn down
+	  and, if AT+UDP=auto,1 owns the link, udp_push_link_lost() schedules
+	  the unattended retry.
+
 config CLIP_CHARGE_ERROR_RECOVERY
 	bool "Release the charger from a latched safety-timer error"
 	default y
@@ -521,6 +552,15 @@ config CLIP_BATTERY_WIFI_TX_LOAD_MA
 	  nRF7002 current (mA) drawn from VBAT-direct while a WiFi UDP file
 	  transfer is active (AP up + transfer). Calibrate the same way as
 	  CLIP_BATTERY_WIFI_AP_LOAD_MA during an active transfer.
+
+config CLIP_BATTERY_WIFI_STA_LOAD_MA
+	int "Measured unseen nRF70 current with STA active, idle (mA)"
+	default 50
+	help
+	  nRF7002 current (mA) drawn from VBAT-direct while a STA session is
+	  active (connecting, associated or reconnecting) without an active
+	  transfer. Separate from the AP idle tier: the station's radio duty
+	  cycle with 802.11 power save differs from beaconing an AP.
 
 config CLIP_BATTERY_IDLE_CURRENT_UA
 	int "Average battery current while idle, fed to the fuel gauge (uA)"

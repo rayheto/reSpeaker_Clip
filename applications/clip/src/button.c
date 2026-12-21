@@ -17,7 +17,7 @@
 #include "haptic.h"
 #include "udp_push.h"
 
-LOG_MODULE_REGISTER(button, LOG_LEVEL_INF); /* flash budget (SN page, see linker/sn_reserve.ld): DBG is compiled for audio/wifi only */
+LOG_MODULE_REGISTER(button, LOG_LEVEL_NONE);
 
 /* Button device from device tree */
 static const struct device *button_dev = DEVICE_DT_GET(DT_NODELABEL(usr_btn));

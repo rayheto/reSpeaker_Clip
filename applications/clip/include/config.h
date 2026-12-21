@@ -8,8 +8,12 @@
 #define CLIP_CONFIG_H
 
 #include <stdint.h>
+#include <stdbool.h>
 #include <stddef.h>
 #include "clip.h"
+#include "reset_txn_policy.h"
+
+struct k_work_q;
 
 /* Configuration keys */
 #define CONFIG_KEY_MODE          0x03
@@ -284,12 +288,91 @@ int config_set_wifi_sta_creds(const char *ssid, const char *psk);
  * (see AT+UDP). Empty host = no server configured. */
 const char *config_get_udp_host(void);
 uint16_t config_get_udp_port(void);
+const char *config_get_udp_sync_token(void);
+int config_set_udp_sync_token(const char *token);
+
+/* Consistent snapshot of target + port + auto + sync token (all four are
+ * one persisted record now, so a reader never sees a new address with an old
+ * token). */
+struct clip_udp_config_snapshot {
+    char host[16];
+    uint16_t port;
+    bool auto_join;
+    char token[17];
+};
+void config_get_udp_snapshot(struct clip_udp_config_snapshot *out);
+/* Atomic snapshot + authorization generation under the same config lock. */
+void config_get_udp_snapshot_gen(struct clip_udp_config_snapshot *out,
+                                 uint32_t *gen_out);
+
+/* Commit a complete UDP sync-server configuration atomically:
+ *  - first writes a blank tombstone when replacing an existing record, then
+ *    the new record (power loss in between loads the disabled tombstone);
+ *  - any write failure leaves the RAM configuration disabled (fail closed)
+ *    and returns the error. */
+int config_set_udp_record(const char *host, uint16_t port, bool auto_on,
+                          const char *token);
+/* Disable the sync server: persists a blank record (target/port/auto/token
+ * all zero) and clears RAM; returns the write error (RAM stays disabled). */
+int config_clear_udp_record(void);
 
 /* Unattended sync: join the router automatically when there is something
  * to upload and a server is configured. */
 bool config_get_wifi_auto(void);
 int config_set_udp_target(const char *host, uint16_t port);
 int config_set_wifi_auto(bool on);
+
+/* True while any owner-reset transaction (pair reset, factory reset, new
+ * BLE owner handoff) is active; setters must reject writes and readers
+ * must fail closed. */
+bool config_owner_reset_active(void);
+
+/* Erase credentials synchronously and safely against the delayed-save work.
+ * config_clear_wifi_sta(): STA SSID/PSK + unattended auto (AT+WSTA=clear).
+ * config_clear_owner_credentials(): STA + UDP target + auto + sync token and a
+ * fresh random AP password (PAIR=reset, FACTORY, new BLE owner). */
+int config_clear_wifi_sta(void);
+int config_clear_owner_credentials(void);
+
+/* New-owner handoff gate + crash-recoverable reset transactions
+ * (see owner_reset_policy.h and reset_txn_policy.h). */
+int config_owner_reset_prearm(void);
+int config_owner_reset_prearm_gen(uint32_t *gen_out);
+int config_owner_reset_persist_marker(void);
+int config_owner_reset_begin(void);
+int config_owner_reset_begin_gen(uint32_t *gen_out);
+int config_owner_reset_finish(void);
+int config_owner_reset_rewrite_marker(void);
+int config_owner_reset_disarm(void);
+bool config_owner_reset_pending(void);
+bool config_owner_reset_query_allowed(void);
+
+/* Transaction-identity checked reset operations: only the holder of
+ * (op, gen) may advance, finish or disarm, and disarming is only allowed
+ * before any destructive step started (phase PREPARED). */
+int config_reset_txn_begin(uint8_t op, uint32_t *gen_out);
+int config_reset_txn_advance(uint32_t gen, uint8_t op, uint8_t phase);
+int config_reset_txn_set_sd_no_card(uint32_t gen, uint8_t op, bool no_card);
+int config_reset_txn_set_sd_media(uint32_t gen, uint8_t op, uint8_t media,
+                                  uint32_t fingerprint);
+int config_reset_txn_sd_reauthorize(uint32_t gen, uint8_t op);
+bool config_reset_txn_is_quarantined(void);
+int config_reset_txn_finish(uint32_t gen, uint8_t op);
+int config_reset_txn_disarm(uint32_t gen, uint8_t op);
+bool config_reset_txn_get(struct clip_reset_txn *out);
+bool config_reset_txn_owned(uint8_t op, uint32_t gen);
+
+/* SN backup readability: at least one raw copy (A/B/sn.bin) readable and
+ * matching @p sn (g_serial_number when NULL/empty); ensure rewrites it. */
+bool config_sn_backup_matches(const char *sn);
+int config_sn_ensure_backup(const char *sn);
+
+/* Monotonic UDP sync-server configuration generation (bumped on every
+ * published/disabled record). */
+uint32_t config_udp_cfg_generation(void);
+
+/* Dedicated low-priority work queue for slow settings/SD I/O. */
+struct k_work_q *clip_maintenance_workq(void);
 
 /* AT+AUTODEL — the auto-delete policy: days (0-30) or -1 for off. Stored and
  * reported only; nothing is deleted (that is how it always was). */

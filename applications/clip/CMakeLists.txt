@@ -40,4 +40,13 @@ target_sources(app PRIVATE
     src/transport_udp.c
     src/battery.c
     src/usb_cdc.c
+    # S1 pure-C security / policy modules (also compiled by tests/wifi_sta_host)
+    src/at_cmd_policy.c
+    src/at_log.c
+    src/wifi_sta_cfg.c
+    src/wifi_sta_policy.c
+    src/wifi_udp_auth.c
+    src/config_store_policy.c
+    src/reset_txn_policy.c
+    src/storage_probe_policy.c
 )

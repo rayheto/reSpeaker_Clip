@@ -25,7 +25,7 @@
 #include "haptic.h"
 #include "usb_cdc.h"
 
-LOG_MODULE_REGISTER(display, LOG_LEVEL_WRN); /* flash budget: INF kept for battery/wifi/storage/button/audio/main */
+LOG_MODULE_REGISTER(display, LOG_LEVEL_NONE); /* flash budget: INF kept for battery/wifi/storage/button/audio/main */
 
 /* =============================================================================
  * Display Configuration
@@ -738,7 +738,7 @@ static void render_status_bar(uint8_t *buf)
 	 * rings). Plain charging is the lightning bolt on the battery at the
 	 * left end and takes no icon here. */
 	bool usb_mode = usb_cdc_is_enabled();
-	bool wifi_up = wifi_ap_is_running();
+	bool wifi_up = wifi_is_operational();
 	bool wifi_sta = wifi_is_sta_mode();
 	icon_id_t icon_id;
 
@@ -1684,7 +1684,7 @@ int display_update_status(const struct display_status *status)
 	memcpy(&g_status, status, sizeof(g_status));
 
 	/* Update WiFi and storage info */
-	g_status.wifi_running = wifi_ap_is_running();
+	g_status.wifi_running = wifi_is_operational();
 	g_status.wifi_sta_connected = wifi_is_sta_connected();
 	struct clip_context *ctx = clip_get_context();
 	g_status.free_space_mb = ctx->status.free_space / 1024;

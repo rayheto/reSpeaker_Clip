@@ -16,6 +16,8 @@
  */
 
 #include <zephyr/kernel.h>
+#include <zephyr/spinlock.h>
+#include <string.h>
 #include <zephyr/sys/reboot.h>
 #include <zephyr/logging/log.h>
 #include <zephyr/drivers/regulator.h>
@@ -39,8 +41,9 @@
 #include "usb_cdc.h"
 #include "button.h"
 #include "config.h"
+#include "ota_wifi_policy.h"
 
-LOG_MODULE_REGISTER(clip_event, LOG_LEVEL_WRN); /* chatty event-flow logs */
+LOG_MODULE_REGISTER(clip_event, LOG_LEVEL_NONE); /* chatty event-flow logs */
 
 /* ========================================================================== */
 /* State Transition Table                                                       */
@@ -100,10 +103,16 @@ static const uint8_t transition_table[CLIP_STATE_OTA + 1][CLIP_EVENT_COUNT] = {
 struct clip_event_item {
     enum clip_event event;
     bool start_rtc;
+    bool wifi_on_auto;
     int start_transport;
+    uint8_t wifi_off_reason;
+    uint32_t wifi_gen;   /* WiFi OFF request gen, OTA token, auto window gen */
     struct k_sem *done_sem;
     struct clip_event_result_info *result;
 };
+
+static int post_event_async_ex(enum clip_event event, bool start_rtc,
+                               uint8_t off_reason, uint32_t wifi_gen);
 
 #define EVENT_QUEUE_SIZE 8
 
@@ -155,10 +164,161 @@ struct k_sem event_notify_sem;
 static struct k_work_delayable ota_progress_work;
 /* Atomic: read cross-thread from the button callback's input gate. */
 static atomic_t ota_in_progress = ATOMIC_INIT(0);
+static atomic_t ota_pending = ATOMIC_INIT(0);
+/* One upload reservation from the first zero-offset chunk (or STARTED):
+ * a new upload/STARTED may not reset a terminal FAILED/WAIT_OFF tracker or
+ * its release generation. */
+static bool ota_upload_reserved;
+static uint32_t ota_upload_gen;
 
 bool clip_event_ota_in_progress(void)
 {
 	return atomic_get(&ota_in_progress) != 0;
+}
+
+bool clip_event_ota_pending(void)
+{
+	return atomic_get(&ota_pending) != 0;
+}
+
+/* OTA-forced WiFi OFF tracking (see ota_wifi_policy.h). */
+static struct ota_off_tracker ota_off_tracker;
+static struct k_spinlock ota_off_lock;
+static struct k_work_delayable ota_wifi_off_work;
+/* Dispatcher-thread only: generation/enqueue error from execute_transition(). */
+static uint32_t ota_off_dispatched_gen;
+static int ota_off_dispatched_err;
+bool clip_event_ota_wifi_fence(void)
+{
+	k_spinlock_key_t key = k_spin_lock(&ota_off_lock);
+	bool fence = ota_off_tracker_fence(&ota_off_tracker);
+
+	k_spin_unlock(&ota_off_lock, key);
+	return fence;
+}
+
+bool clip_event_ota_wifi_failed(void)
+{
+	k_spinlock_key_t key = k_spin_lock(&ota_off_lock);
+	bool failed = ota_off_tracker_failed(&ota_off_tracker);
+
+	k_spin_unlock(&ota_off_lock, key);
+	return failed;
+}
+
+static void ota_wifi_off_work_handler(struct k_work *work);
+
+static void ota_off_track_ota_end(void)
+{
+	k_work_reschedule(&ota_wifi_off_work, K_NO_WAIT);
+}
+
+static bool ota_off_dispatch_token_active(uint32_t token)
+{
+	k_spinlock_key_t key = k_spin_lock(&ota_off_lock);
+	bool active = token != 0U &&
+		      ota_off_tracker.state == OTA_OFF_STATE_POSTED &&
+		      ota_off_tracker.token == token;
+
+	k_spin_unlock(&ota_off_lock, key);
+	return active;
+}
+
+static void ota_off_dispatch_finish(uint32_t token, int rc, uint32_t gen)
+{
+	k_spinlock_key_t key = k_spin_lock(&ota_off_lock);
+
+	(void)ota_off_tracker_delivery_result(&ota_off_tracker, token,
+					      rc == 0, gen,
+					      k_uptime_get_32());
+	k_spin_unlock(&ota_off_lock, key);
+}
+
+static void ota_wifi_off_work_handler(struct k_work *work)
+{
+	struct ota_off_observation obs;
+	enum ota_off_action action;
+	k_spinlock_key_t key;
+	uint32_t now = k_uptime_get_32();
+	uint32_t snap_gen;
+	uint8_t snap_state;
+	uint32_t post_token = 0U;
+	uint32_t next_delay = 0U;
+	bool post_needed = false;
+	bool req_done = false;
+	int32_t req_rc = 0;
+
+	ARG_UNUSED(work);
+
+	key = k_spin_lock(&ota_off_lock);
+	snap_gen = ota_off_tracker.gen;
+	snap_state = ota_off_tracker.state;
+	k_spin_unlock(&ota_off_lock, key);
+
+	memset(&obs, 0, sizeof(obs));
+	obs.now_ms = now;
+	obs.ota_busy = clip_event_ota_in_progress() || clip_event_ota_pending();
+	obs.wifi_running = wifi_is_running();
+	obs.wifi_pending = wifi_on_pending();
+	obs.wifi_recovering = wifi_is_recovering();
+	obs.recovery_terminal = wifi_recovery_terminal();
+	obs.wifi_scan_active = wifi_scan_active();
+	if (snap_gen != 0U && snap_state == OTA_OFF_STATE_WAIT_OFF) {
+		int wrc = wifi_wait_request_done(snap_gen, K_NO_WAIT, &req_rc);
+
+		if (wrc == 0) {
+			req_done = true;
+		} else if (wrc == -ESTALE) {
+			/* Evicted result: never assume success. If the radio is
+			 * quiescent the tick's live top branch records DONE; while
+			 * anything still runs, keep waiting instead of advancing the
+			 * tracker with an unknown outcome. */
+			req_done = false;
+			req_rc = 0;
+		} else if (wrc == -EINVAL) {
+			req_done = true;
+			req_rc = -EINVAL;
+		}
+	}
+	obs.req_done = req_done;
+	obs.req_rc = req_rc;
+
+	key = k_spin_lock(&ota_off_lock);
+	/* The tracker may have advanced while the observations were collected
+	 * (delivery result, OTA end, new upload): re-read it under the lock and
+	 * drop a stale observation instead of advancing the newer state. */
+	if (ota_off_tracker.gen != snap_gen ||
+	    ota_off_tracker.state != snap_state) {
+		k_spin_unlock(&ota_off_lock, key);
+		k_work_schedule(&ota_wifi_off_work, K_MSEC(OTA_OFF_POLL_MS));
+		return;
+	}
+	action = ota_off_tracker_tick(&ota_off_tracker, &obs);
+	if (action == OTA_OFF_ACTION_POST) {
+		post_needed = true;
+		post_token = ota_off_tracker.token;
+	}
+	next_delay = ota_off_tracker.next_delay_ms;
+	k_spin_unlock(&ota_off_lock, key);
+
+	if (post_needed) {
+		int pret = post_event_async_ex(CLIP_EVENT_WIFI_OFF, false,
+					       CLIP_WIFI_OFF_REASON_OTA, post_token);
+
+		if (pret != 0) {
+			key = k_spin_lock(&ota_off_lock);
+			ota_off_tracker_on_post(&ota_off_tracker, false, now);
+			next_delay = ota_off_tracker.next_delay_ms;
+			k_spin_unlock(&ota_off_lock, key);
+		}
+	}
+
+	if (action != OTA_OFF_ACTION_STOP && action != OTA_OFF_ACTION_DONE) {
+		if (next_delay == 0U) {
+			next_delay = OTA_OFF_POLL_MS;
+		}
+		k_work_schedule(&ota_wifi_off_work, K_MSEC(next_delay));
+	}
 }
 
 void clip_request_shutdown(void)
@@ -231,7 +391,9 @@ static uint32_t g_ota_chunk_count = 0;
 
 static enum clip_event_result execute_transition(enum clip_event event,
                                                  enum clip_state from,
-                                                 enum clip_state to);
+                                                 enum clip_state to,
+                                                 const struct clip_event_item *item,
+                                                 struct clip_event_result_info *info);
 
 /* Still alive LONG after POWER_OFF_EXEC started: the shutdown hung.
  * A reboot is the WRONG recovery for a power-off intent — on devices
@@ -282,7 +444,7 @@ static void shutdown_failsafe_thread_fn(void *p1, void *p2, void *p3)
 		}
 	}
 }
-static K_THREAD_STACK_DEFINE(shutdown_failsafe_stack, 2048);
+static K_THREAD_STACK_DEFINE(shutdown_failsafe_stack, 1024);
 static struct k_thread shutdown_failsafe_thread;
 
 static void shutdown_failsafe_fn(struct k_timer *tmr)
@@ -304,26 +466,137 @@ static enum mgmt_cb_return mcumgr_dfu_cb(uint32_t event, enum mgmt_cb_return pre
     if (event == MGMT_EVT_OP_IMG_MGMT_DFU_STARTED) {
         LOG_INF("OTA started");
         k_mutex_lock(&ota_mutex, K_FOREVER);
-        g_ota_total_size = 0;
-        g_ota_chunk_count = 0;
+        /* The first zero-offset CHUNK usually reserved the upload just
+         * before STARTED. Never reset an existing reservation or a
+         * terminal/WAIT_OFF tracker from here. */
+        if (!ota_upload_reserved) {
+            k_spinlock_key_t key;
+            bool allowed;
+
+            wifi_policy_lock();
+            key = k_spin_lock(&ota_off_lock);
+            allowed = ota_wifi_new_upload_allowed(&ota_off_tracker,
+                                                  wifi_recovery_terminal());
+            if (allowed) {
+                atomic_set(&ota_pending, 0);
+                atomic_set(&ota_in_progress, 1);
+                ota_upload_reserved = true;
+                ota_upload_gen++;
+                if (ota_upload_gen == 0U) {
+                    ota_upload_gen = 1U;
+                }
+                ota_off_tracker_begin(&ota_off_tracker, k_uptime_get_32());
+                wifi_scan_cancel();
+            }
+            k_spin_unlock(&ota_off_lock, key);
+            wifi_policy_unlock();
+            if (!allowed) {
+                g_ota_total_size = 0;
+                g_ota_chunk_count = 0;
+                k_mutex_unlock(&ota_mutex);
+                if (rc) {
+                    *rc = MGMT_ERR_EBUSY;
+                }
+                return MGMT_CB_ERROR_RC;
+            }
+            k_work_reschedule(&ota_wifi_off_work, K_NO_WAIT);
+            clip_post_event(CLIP_EVENT_OTA_START);
+            /* Counters belong to the reservation: reset only when this
+             * STARTED actually started a new upload (NCS sends the first
+             * zero-offset CHUNK before STARTED; use the CHUNK totals). */
+            g_ota_total_size = 0;
+            g_ota_chunk_count = 0;
+        }
         k_mutex_unlock(&ota_mutex);
-        atomic_set(&ota_in_progress, 1);
-        /* Start periodic work to poll g_img_mgmt_state */
         k_work_schedule(&ota_progress_work, K_MSEC(OTA_PROGRESS_POLL_INTERVAL_MS));
-        clip_post_event(CLIP_EVENT_OTA_START);
     } else if (event == MGMT_EVT_OP_IMG_MGMT_DFU_CHUNK) {
         if (data && data_size >= sizeof(struct img_mgmt_upload_check)) {
             struct img_mgmt_upload_check *check = (struct img_mgmt_upload_check *)data;
 
-            /* Get total size from action (only once, on first chunk) */
             k_mutex_lock(&ota_mutex, K_FOREVER);
 
-            /* Detect OTA resume: first chunk with offset > 0 means resuming */
-            if (!atomic_get(&ota_in_progress) && check->req && check->req->off > 0) {
-                LOG_INF("OTA resumed at offset %zu", (size_t)check->req->off);
-                atomic_set(&ota_in_progress, 1);
-                k_work_schedule(&ota_progress_work, K_MSEC(OTA_PROGRESS_POLL_INTERVAL_MS));
-                clip_post_event(CLIP_EVENT_OTA_START);
+            /* Terminal forced-OFF failure blocks every subsequent chunk of
+             * this upload (no recovery-gap uploads). */
+            if (check->req &&
+                ota_upload_chunk_blocked(atomic_get(&ota_in_progress) != 0,
+                                         clip_event_ota_wifi_failed())) {
+                k_mutex_unlock(&ota_mutex);
+                if (rc) {
+                    *rc = MGMT_ERR_EBUSY;
+                }
+                return MGMT_CB_ERROR_RC;
+            }
+
+            if (check->req) {
+                size_t offset = check->req->off;
+                bool in_progress = atomic_get(&ota_in_progress) != 0;
+                bool zero = (offset == 0);
+                bool first_zero = (zero && !ota_upload_reserved &&
+                                   !in_progress);
+                bool resume = (offset > 0 && !in_progress);
+
+                /* A zero-offset CHUNK while this upload is still reserved or
+                 * in progress is a second image attempt on the same
+                 * reservation: reject it so a new image can never inherit
+                 * the previous upload's reservation/counters. */
+                if (zero && !first_zero) {
+                    k_mutex_unlock(&ota_mutex);
+                    if (rc) {
+                        *rc = MGMT_ERR_EBUSY;
+                    }
+                    return MGMT_CB_ERROR_RC;
+                }
+                if (first_zero || resume) {
+                    k_spinlock_key_t key;
+                    bool allowed;
+
+                    wifi_policy_lock();
+                    key = k_spin_lock(&ota_off_lock);
+                    if (first_zero) {
+                        allowed = ota_wifi_new_upload_allowed(
+                            &ota_off_tracker, wifi_recovery_terminal());
+                    } else {
+                        allowed = ota_wifi_resume_allowed(
+                            &ota_off_tracker, wifi_recovery_terminal());
+                    }
+                    if (allowed) {
+                        atomic_set(&ota_pending, 0);
+                        atomic_set(&ota_in_progress, 1);
+                        ota_upload_reserved = true;
+                        ota_upload_gen++;
+                        if (ota_upload_gen == 0U) {
+                            ota_upload_gen = 1U;
+                        }
+                        if (first_zero) {
+                            ota_off_tracker_begin(&ota_off_tracker,
+                                                  k_uptime_get_32());
+                        }
+                        /* Both a new upload and a non-zero resume preempt
+                         * an active scan. */
+                        wifi_scan_cancel();
+                    }
+                    k_spin_unlock(&ota_off_lock, key);
+                    wifi_policy_unlock();
+                    if (!allowed) {
+                        k_mutex_unlock(&ota_mutex);
+                        if (rc) {
+                            *rc = MGMT_ERR_EBUSY;
+                        }
+                        return MGMT_CB_ERROR_RC;
+                    }
+                    if (first_zero) {
+                        /* A new upload starts from clean counters. */
+                        g_ota_total_size = 0;
+                        g_ota_chunk_count = 0;
+                        k_work_reschedule(&ota_wifi_off_work, K_NO_WAIT);
+                        clip_post_event(CLIP_EVENT_OTA_START);
+                    } else {
+                        LOG_INF("OTA resumed at offset %zu", offset);
+                    }
+                    k_work_schedule(&ota_progress_work,
+                                    K_MSEC(OTA_PROGRESS_POLL_INTERVAL_MS));
+                    k_work_reschedule(&ota_wifi_off_work, K_NO_WAIT);
+                }
             }
 
             if (check->action && g_ota_total_size == 0) {
@@ -334,14 +607,12 @@ static enum mgmt_cb_return mcumgr_dfu_cb(uint32_t event, enum mgmt_cb_return pre
                 }
             }
 
-            /* Calculate and update progress using offset if available */
             if (check->req) {
                 size_t offset = check->req->off;
                 size_t req_size = check->req->size;
 
                 LOG_DBG("req: off=%zu, size=%zu", offset, req_size);
 
-                /* Use req->size if total size not yet set */
                 if (g_ota_total_size == 0 && req_size > 0 && req_size != SIZE_MAX) {
                     g_ota_total_size = req_size;
                     LOG_INF("OTA size(req): %zu", g_ota_total_size);
@@ -357,10 +628,8 @@ static enum mgmt_cb_return mcumgr_dfu_cb(uint32_t event, enum mgmt_cb_return pre
                 }
             }
 
-            /* Fallback: use chunk count for visual feedback */
             g_ota_chunk_count++;
             if (g_ota_total_size == 0 && g_ota_chunk_count > 1) {
-                /* Show animated progress based on chunk count (0-90%) */
                 uint8_t pct = (g_ota_chunk_count % 90);
                 k_mutex_unlock(&ota_mutex);
                 display_set_ota_progress(pct);
@@ -378,9 +647,13 @@ static enum mgmt_cb_return mcumgr_dfu_cb(uint32_t event, enum mgmt_cb_return pre
                 g_ota_chunk_count);
         g_ota_total_size = 0;
         g_ota_chunk_count = 0;
+        ota_upload_reserved = false;
         k_mutex_unlock(&ota_mutex);
+        wifi_policy_lock();
         atomic_clear(&ota_in_progress);
-        /* Cancel the progress work */
+        atomic_set(&ota_pending, 1);
+        wifi_policy_unlock();
+        k_work_reschedule(&ota_wifi_off_work, K_NO_WAIT);
         k_work_cancel_delayable(&ota_progress_work);
         display_set_ota_progress(100);
     } else if (event == MGMT_EVT_OP_IMG_MGMT_DFU_STOPPED) {
@@ -388,8 +661,13 @@ static enum mgmt_cb_return mcumgr_dfu_cb(uint32_t event, enum mgmt_cb_return pre
         LOG_INF("OTA stopped/cancelled (%u chunks)", g_ota_chunk_count);
         g_ota_total_size = 0;
         g_ota_chunk_count = 0;
+        ota_upload_reserved = false;
         k_mutex_unlock(&ota_mutex);
+        wifi_policy_lock();
         atomic_clear(&ota_in_progress);
+        atomic_set(&ota_pending, 0);
+        wifi_policy_unlock();
+        ota_off_track_ota_end();
         k_work_cancel_delayable(&ota_progress_work);
         clip_post_event(CLIP_EVENT_OTA_DONE);
     }
@@ -399,9 +677,24 @@ static enum mgmt_cb_return mcumgr_dfu_cb(uint32_t event, enum mgmt_cb_return pre
 
 void clip_event_ota_cancel(void)
 {
-    if (ota_in_progress) {
-        LOG_INF("OTA cancelled (BLE disconnect)");
+    bool was_in_progress;
+
+    /* Same lock order as the mcumgr callbacks: ota_mutex -> policy lock. */
+    k_mutex_lock(&ota_mutex, K_FOREVER);
+    wifi_policy_lock();
+    was_in_progress = atomic_get(&ota_in_progress) != 0;
+    if (was_in_progress) {
         atomic_clear(&ota_in_progress);
+        atomic_set(&ota_pending, 0);
+        ota_upload_reserved = false;
+        g_ota_total_size = 0;
+        g_ota_chunk_count = 0;
+    }
+    wifi_policy_unlock();
+    k_mutex_unlock(&ota_mutex);
+    if (was_in_progress) {
+        LOG_INF("OTA cancelled (BLE disconnect)");
+        ota_off_track_ota_end();
         k_work_cancel_delayable(&ota_progress_work);
         clip_post_event(CLIP_EVENT_OTA_DONE);
     }
@@ -475,6 +768,7 @@ int clip_event_init(void)
     k_sem_init(&event_notify_sem, 0, 1);
 
     k_work_init_delayable(&ota_progress_work, ota_progress_work_handler);
+    k_work_init_delayable(&ota_wifi_off_work, ota_wifi_off_work_handler);
     k_work_init(&adv_restart_work, adv_restart_work_fn);
     k_work_init_delayable(&sd_idle_poweroff_work, sd_idle_poweroff_work_handler);
     k_thread_create(&shutdown_thread_data, shutdown_thread_stack,
@@ -554,12 +848,15 @@ enum clip_state clip_event_get_state(void)
 /* Event Submission                                                            */
 /* ========================================================================== */
 
-static int post_event_async(enum clip_event event, bool start_rtc)
+static int post_event_async_ex(enum clip_event event, bool start_rtc,
+                               uint8_t off_reason, uint32_t wifi_gen)
 {
     struct clip_event_item item = {
         .event = event,
         .start_rtc = start_rtc,
         .start_transport = TRANSPORT_TYPE_BLE,
+        .wifi_off_reason = off_reason,
+        .wifi_gen = wifi_gen,
     };
 
     int ret = k_msgq_put(&clip_ev_msgq, &item, K_NO_WAIT);
@@ -572,9 +869,40 @@ static int post_event_async(enum clip_event event, bool start_rtc)
     return 0;
 }
 
-static int post_event_sync(enum clip_event event, bool start_rtc,
-                           int start_transport,
-                           struct clip_event_result_info *info)
+int clip_post_wifi_on_auto(uint32_t window_gen)
+{
+    struct clip_event_item item = {
+        .event = CLIP_EVENT_WIFI_ON,
+        .wifi_on_auto = true,
+        .start_transport = TRANSPORT_TYPE_BLE,
+        .wifi_off_reason = CLIP_WIFI_OFF_REASON_USER,
+        .wifi_gen = window_gen,
+    };
+
+    int ret = k_msgq_put(&clip_ev_msgq, &item, K_NO_WAIT);
+    if (ret != 0) {
+        LOG_WRN("Event queue full, dropping auto WIFI_ON");
+        return ret;
+    }
+    k_sem_give(&event_notify_sem);
+    return 0;
+}
+
+int clip_post_wifi_off_revert(uint32_t failed_gen)
+{
+    return post_event_async_ex(CLIP_EVENT_WIFI_OFF, false,
+                               CLIP_WIFI_OFF_REASON_REVERT, failed_gen);
+}
+
+static int post_event_async(enum clip_event event, bool start_rtc)
+{
+    return post_event_async_ex(event, start_rtc, CLIP_WIFI_OFF_REASON_USER, 0U);
+}
+
+static int post_event_sync_reason(enum clip_event event, bool start_rtc,
+                                  int start_transport, uint8_t reason,
+                                  uint32_t gen,
+                                  struct clip_event_result_info *info)
 {
     struct k_sem sem;
     k_sem_init(&sem, 0, 1);
@@ -583,6 +911,8 @@ static int post_event_sync(enum clip_event event, bool start_rtc,
         .event = event,
         .start_rtc = start_rtc,
         .start_transport = start_transport,
+        .wifi_off_reason = reason,
+        .wifi_gen = gen,
         .done_sem = &sem,
         .result = info,
     };
@@ -592,6 +922,7 @@ static int post_event_sync(enum clip_event event, bool start_rtc,
         if (info) {
             info->result = CLIP_EVENT_BUSY;
             info->error_code = ret;
+            info->wifi_gen = 0U;
         }
         return ret;
     }
@@ -599,6 +930,22 @@ static int post_event_sync(enum clip_event event, bool start_rtc,
     k_sem_give(&event_notify_sem);
     k_sem_take(&sem, K_FOREVER);
     return 0;
+}
+
+static int post_event_sync(enum clip_event event, bool start_rtc,
+                           int start_transport,
+                           struct clip_event_result_info *info)
+{
+    return post_event_sync_reason(event, start_rtc, start_transport,
+                                  CLIP_WIFI_OFF_REASON_USER, 0U, info);
+}
+
+int clip_post_event_sync_reason(enum clip_event event, uint8_t reason,
+                                uint32_t gen,
+                                struct clip_event_result_info *info)
+{
+    return post_event_sync_reason(event, false, TRANSPORT_TYPE_BLE, reason,
+                                  gen, info);
 }
 
 int clip_post_event(enum clip_event event)
@@ -609,6 +956,12 @@ int clip_post_event(enum clip_event event)
 int clip_post_start_event(bool rtc)
 {
     return post_event_async(CLIP_EVENT_START, rtc);
+}
+
+int clip_post_stop_for(uint32_t rtc_gen)
+{
+    return post_event_async_ex(CLIP_EVENT_STOP, false,
+                               CLIP_WIFI_OFF_REASON_USER, rtc_gen);
 }
 
 int clip_post_event_sync(enum clip_event event,
@@ -639,10 +992,17 @@ void clip_event_process(void)
     while (k_msgq_get(&clip_ev_msgq, &item, K_NO_WAIT) == 0) {
         enum clip_state current = (enum clip_state)atomic_get(&g_state);
 
+        if (item.result) {
+            item.result->result = CLIP_EVENT_ERROR;
+            item.result->error_code = 0;
+            item.result->wifi_gen = 0U;
+        }
+
         /* Shutdown in progress: refuse new work (see shutdown_active).
          * Drop the event — a queued START replayed after recovery would
          * be stale — and hand sync callers CLIP_EVENT_BUSY. */
-        if (atomic_get(&shutdown_active)) {
+        if (atomic_get(&shutdown_active) &&
+            item.event != CLIP_EVENT_WIFI_OFF) {
             LOG_INF("shutdown active, refusing event %d", item.event);
             if (item.result) {
                 item.result->result = CLIP_EVENT_BUSY;
@@ -652,6 +1012,87 @@ void clip_event_process(void)
 
         if (item.event >= CLIP_EVENT_COUNT) {
             LOG_DBG("Invalid event: %d", item.event);
+            goto notify;
+        }
+
+        /* OTA-tagged forced OFF: bypass the transition table (reachable from
+         * ANY state, IDLE/recovery included), cancel pending ONs/STA
+         * reconnects/scans, and report the REAL request generation / result
+         * back to the tracker so a terminal failure can fence the upload. */
+        if (item.event == CLIP_EVENT_WIFI_OFF &&
+            item.wifi_off_reason == CLIP_WIFI_OFF_REASON_OTA) {
+            uint32_t token = item.wifi_gen;
+            bool token_active = ota_off_dispatch_token_active(token);
+            bool ota_busy = clip_event_ota_in_progress() ||
+                            clip_event_ota_pending();
+            bool running = wifi_is_running();
+            bool pending = wifi_on_pending();
+            enum ota_wifi_off_dispatch act =
+                ota_wifi_off_dispatch_action(
+                    ota_busy, current == CLIP_STATE_WIFI_SYNC,
+                    running, pending);
+
+            if (!token_active) {
+                /* Duplicate/stale delivery: never enqueue or tear down a
+                 * newer session; only converge an empty WIFI_SYNC state. */
+                if (act == OTA_OFF_DISPATCH_CONVERGE) {
+                    atomic_set(&g_state, CLIP_STATE_IDLE);
+                }
+                if (item.result) {
+                    item.result->result = CLIP_EVENT_OK;
+                }
+                goto notify;
+            }
+            if (act == OTA_OFF_DISPATCH_DROP) {
+                if (item.result) {
+                    item.result->result = CLIP_EVENT_OK;
+                }
+                goto notify;
+            }
+            if (act == OTA_OFF_DISPATCH_CONVERGE) {
+                atomic_set(&g_state, CLIP_STATE_IDLE);
+                ota_off_dispatch_finish(token, 0, 0U);
+                if (item.result) {
+                    item.result->result = CLIP_EVENT_OK;
+                }
+                goto notify;
+            }
+            /* OTA active: force OFF. */
+            {
+                enum clip_event_result r = CLIP_EVENT_OK;
+                bool to_idle = current == CLIP_STATE_WIFI_SYNC;
+
+                ota_off_dispatched_gen = 0U;
+                ota_off_dispatched_err = 0;
+                r = execute_transition(CLIP_EVENT_WIFI_OFF, current,
+                                       to_idle ? CLIP_STATE_IDLE : current,
+                                       &item, item.result);
+                if (r == CLIP_EVENT_OK && to_idle) {
+                    atomic_set(&g_state, (atomic_val_t)CLIP_STATE_IDLE);
+                }
+                ota_off_dispatch_finish(
+                    token,
+                    r == CLIP_EVENT_OK ? 0 :
+                        (ota_off_dispatched_err ? ota_off_dispatched_err :
+                                                  -EIO),
+                    r == CLIP_EVENT_OK ? ota_off_dispatched_gen : 0U);
+                if (item.result) {
+                    item.result->result = r;
+                }
+                goto notify;
+            }
+        }
+
+        /* A late RTC timeout/disconnect STOP carries the RTC session
+         * generation it belongs to: never stop a newer recording. */
+        if (item.event == CLIP_EVENT_STOP && item.wifi_gen != 0U &&
+            (!g_current_session_rtc ||
+             item.wifi_gen != rtc_stream_generation())) {
+            LOG_DBG("stale RTC STOP dropped (gen=%u)",
+                    (unsigned)item.wifi_gen);
+            if (item.result) {
+                item.result->result = CLIP_EVENT_OK;
+            }
             goto notify;
         }
 
@@ -665,7 +1106,7 @@ void clip_event_process(void)
          * SpeexDSP while WiFi is up, so normal Opus fits: ~18 KB free beside AP,
          * ~33 KB beside STA). */
 #ifdef CONFIG_CLIP_STA_RECORDING
-        bool sta_up = wifi_is_sta_mode() && wifi_ap_is_running();
+        bool sta_up = wifi_is_sta_mode() && wifi_is_operational();
 #else
         bool sta_up = false;
 #endif
@@ -707,6 +1148,40 @@ void clip_event_process(void)
             goto notify;
         }
 
+        bool udp_rtc_off = (item.event == CLIP_EVENT_WIFI_OFF &&
+                            current == CLIP_STATE_RECORDING &&
+                            rtc_stream_session_active() &&
+                            rtc_stream_transport_type() ==
+                                TRANSPORT_TYPE_UDP);
+
+        /* A user/revert/reset OFF when the top-level state is not WIFI_SYNC
+         * but the radio is still running/recovering (e.g. IDLE + recovery,
+         * or a reconnect) must still reach the worker. A UDP RTC stream on a
+         * RECORDING state takes the normal path so the state becomes IDLE. */
+        if (item.event == CLIP_EVENT_WIFI_OFF &&
+            current != CLIP_STATE_WIFI_SYNC && !udp_rtc_off &&
+            (wifi_is_running() || wifi_on_pending())) {
+            enum clip_event_result r =
+                execute_transition(item.event, current, current, &item,
+                                   item.result);
+            if (item.result) {
+                item.result->result = r;
+            }
+            goto notify;
+        }
+        if (item.event == CLIP_EVENT_WIFI_OFF &&
+            (item.wifi_off_reason == CLIP_WIFI_OFF_REASON_USER ||
+             item.wifi_off_reason == CLIP_WIFI_OFF_REASON_RESET) &&
+            current != CLIP_STATE_WIFI_SYNC && !udp_rtc_off &&
+            wifi_radio_idle_off_allowed(wifi_is_running(),
+                                        wifi_on_pending())) {
+            /* Idempotent OFF while the radio is already off and idle. */
+            if (item.result) {
+                item.result->result = CLIP_EVENT_OK;
+            }
+            goto notify;
+        }
+
         uint8_t next = transition_table[current][item.event];
 
         if (next == TRANS_INVALID && (sta_up || current_start_rtc)) {
@@ -717,7 +1192,7 @@ void clip_event_process(void)
         }
         if (next == TRANS_INVALID && current == CLIP_STATE_RECORDING &&
             item.event == CLIP_EVENT_WIFI_OFF &&
-            (sta_up || wifi_ap_is_running() || wifi_on_pending())) {
+            (sta_up || wifi_is_running() || wifi_on_pending())) {
             /* WiFi going down while an RTC stream is running: a UDP stream
              * ends with its WiFi link (back to IDLE); a BLE stream or STA
              * recording stays in RECORDING. */
@@ -731,11 +1206,17 @@ void clip_event_process(void)
         /* When stopping a recording/RTC stream that ran beside WiFi, return
          * to WIFI_SYNC so AT+WIFI=off / AT+WSTA=off keep working cleanly. */
         if (item.event == CLIP_EVENT_STOP && next == CLIP_STATE_IDLE &&
-            (wifi_ap_is_running() || wifi_on_pending())) {
+            (wifi_is_running() || wifi_on_pending())) {
             next = CLIP_STATE_WIFI_SYNC;
         }
         if (next == TRANS_INVALID) {
             LOG_WRN("Invalid transition: state=%d event=%d", current, item.event);
+            if (item.event == CLIP_EVENT_WIFI_ON) {
+                /* Only the event's own auto reservation gen may be aborted;
+                 * a non-auto invalid event (gen 0) or an old queued auto
+                 * event must not clear a newer pending reservation. */
+                udp_push_window_abort_gen(item.wifi_gen);
+            }
             if (item.result) {
                 item.result->result = CLIP_EVENT_INVALID;
             }
@@ -745,7 +1226,8 @@ void clip_event_process(void)
         enum clip_state new_state = (next == TRANS_SAME) ? current
                                                          : (enum clip_state)next;
 
-        enum clip_event_result result = execute_transition(item.event, current, new_state);
+        enum clip_event_result result = execute_transition(item.event, current, new_state,
+                                                           &item, item.result);
 
         if (result == CLIP_EVENT_OK && next != TRANS_SAME) {
             /* Sanity check: warn if state leaves RECORDING while audio active */
@@ -850,12 +1332,11 @@ static void shutdown_thread_fn(void)
                 k_sleep(K_MSEC(100));
             }
         } else {
-            LOG_ERR("Regulators not ready for ship mode");
             err = -ENODEV;
         }
 
         /* Still alive: ship mode could not be entered. Recover. */
-        LOG_ERR("power-off failed (%d), recovering", err);
+        LOG_ERR("poweroff failed %d", err);
         k_timer_stop(&shutdown_failsafe);
 
         /* The dispatcher was gated and this thread may have force-stopped
@@ -893,7 +1374,9 @@ static void shutdown_thread_fn(void)
 
 static enum clip_event_result execute_transition(enum clip_event event,
                                                  enum clip_state from,
-                                                 enum clip_state to)
+                                                 enum clip_state to,
+                                                 const struct clip_event_item *item,
+                                                 struct clip_event_result_info *info)
 {
     struct clip_context *c = clip_get_context();
     int err;
@@ -916,7 +1399,7 @@ static enum clip_event_result execute_transition(enum clip_event event,
             /* RTC session: pipeline only — no SD session, works on a full
              * card, over BLE or Wi-Fi UDP. */
             if (current_start_transport == TRANSPORT_TYPE_UDP) {
-                if (!wifi_ap_is_running() || !transport_udp_is_active()) {
+                if (!wifi_is_operational() || !transport_udp_is_active()) {
                     LOG_DBG("RTC refused: UDP transport not active");
                     return CLIP_EVENT_INVALID;
                 }
@@ -937,7 +1420,6 @@ static enum clip_event_result execute_transition(enum clip_event event,
                 if (err == -EBUSY) {
                     return CLIP_EVENT_BUSY;
                 }
-                LOG_ERR("audio_start_rtc failed: %d", err);
                 display_post_error("Cannot Record", "Try Again");
                 return CLIP_EVENT_ERROR;
             }
@@ -945,7 +1427,7 @@ static enum clip_event_result execute_transition(enum clip_event event,
             rtc_stream_session_begin(audio_get_session_id(), current_start_transport);
             g_current_session_rtc = true;
             display_post_event(UI_EVENT_REC_START);
-            display_set_recording(true, !wifi_ap_is_running() && c->config.mode == MODE_ENHANCED);
+            display_set_recording(true, !wifi_is_operational() && c->config.mode == MODE_ENHANCED);
             ble_notify_state_change("STREAMING", audio_get_session_id(), -1);
             return CLIP_EVENT_OK;
         }
@@ -953,7 +1435,6 @@ static enum clip_event_result execute_transition(enum clip_event event,
         /* SD may be idle-powered-off — bring it up before recording writes */
         err = storage_ensure_mounted();
         if (err) {
-            LOG_ERR("storage_ensure_mounted failed: %d", err);
             display_post_error("Cannot Record", "SD Card Error");
             return CLIP_EVENT_ERROR;
         }
@@ -973,7 +1454,6 @@ static enum clip_event_result execute_transition(enum clip_event event,
             if (err == -EBUSY) {
                 return CLIP_EVENT_BUSY;
             }
-            LOG_ERR("audio_start_recording failed: %d", err);
             display_post_error("Cannot Record", "Try Again");
             return CLIP_EVENT_ERROR;
         }
@@ -1038,7 +1518,6 @@ static enum clip_event_result execute_transition(enum clip_event event,
              * The recording tail may be cut, which is acceptable. */
             LOG_WRN("stop slow (SD busy), IDLE async");
         } else if (err) {
-            LOG_ERR("audio_stop_recording failed: %d", err);
             return CLIP_EVENT_ERROR;
         }
 
@@ -1079,7 +1558,6 @@ static enum clip_event_result execute_transition(enum clip_event event,
 
         err = audio_pause_recording();
         if (err) {
-            LOG_ERR("audio_pause_recording failed: %d", err);
             return CLIP_EVENT_ERROR;
         }
         display_post_event(UI_EVENT_REC_PAUSE);
@@ -1101,7 +1579,6 @@ static enum clip_event_result execute_transition(enum clip_event event,
         haptic_play_pattern(HAPTIC_SHORT);
         err = audio_resume_recording();
         if (err) {
-            LOG_ERR("audio_resume_recording failed: %d", err);
             return CLIP_EVENT_ERROR;
         }
         display_post_event(UI_EVENT_REC_RESUME);
@@ -1126,7 +1603,6 @@ static enum clip_event_result execute_transition(enum clip_event event,
 
         err = audio_add_bookmark();
         if (err) {
-            LOG_ERR("audio_add_bookmark failed: %d", err);
             return CLIP_EVENT_ERROR;
         }
         haptic_play_pattern(HAPTIC_SHORT);  /* mark = 1 buzz (button or AT) */
@@ -1143,41 +1619,95 @@ static enum clip_event_result execute_transition(enum clip_event event,
 
     case CLIP_EVENT_WIFI_ON:
     {
-        /* Refuse to start the AP on a low cell unless charging/VBUS. The
-         * AT layer checks this first for a specific message; this guard
-         * covers any other future caller. An already-running AP is left
-         * alone (idempotent re-issue). */
-        if (!wifi_ap_is_running() && !battery_wifi_allowed()) {
+        bool auto_start = (item != NULL && item->wifi_on_auto);
+        uint32_t auto_gen = (item != NULL) ? item->wifi_gen : 0U;
+
+        if (auto_start && !udp_push_auto_event_valid(auto_gen)) {
+            /* Reservation canceled/expired before dispatch: never start
+             * an AP from a stale auto event. auto_event_valid already
+             * aborted only this gen's own reservation. */
+            return CLIP_EVENT_INVALID;
+        }
+        /* Owner-handoff, OTA and radio-owner admission are checked and the
+         * request is queued under the SAME policy lock: a DFU_STARTED or a
+         * scan reservation cannot slip between check and enqueue. */
+        wifi_policy_lock();
+        bool ota_blocked = ota_wifi_start_blocked(
+            clip_event_ota_in_progress(), clip_event_ota_pending(),
+            clip_event_ota_wifi_fence());
+        bool blocked = !wifi_radio_on_allowed(
+            wifi_is_recovering(), wifi_scan_active(), ota_blocked,
+            config_owner_reset_active());
+        if (!blocked && !wifi_is_operational() && !battery_wifi_allowed()) {
+            wifi_policy_unlock();
             LOG_DBG("WiFi start refused: battery too low");
             display_post_notice("WiFi Error", "Battery Low");
+            if (auto_start) {
+                udp_push_window_abort_gen(auto_gen);
+            } else {
+                udp_push_window_abort();
+            }
+            return CLIP_EVENT_INVALID;
+        }
+        if (blocked) {
+            wifi_policy_unlock();
+            LOG_WRN("wifi start refused: reset/OTA/scan");
+            if (auto_start) {
+                udp_push_window_abort_gen(auto_gen);
+            } else {
+                udp_push_window_abort();
+            }
             return CLIP_EVENT_INVALID;
         }
 
-        /* Kick the WiFi worker and return NOW: wifi_on() blocks for
-         * seconds (RPU boot + AP-enable retries) and used to freeze the
-         * whole dispatcher — button events queued unseen, no UI events
-         * posted. The state commits to WIFI_SYNC optimistically; the
-         * worker reverts via WIFI_OFF if bring-up fails. AT+WIFI keeps
-         * its old "ok:true => AP is up" timing by waiting on the worker
-         * from the AT thread (wifi_wait_ops_done).
-         *
-         * Always enqueue — no wifi_ap_is_running() early-return: with
-         * async teardown, ap_running stays true up to ~3 s after WIFI_OFF
-         * dispatched, and an ON arriving in that window would early-return
-         * WITHOUT queueing anything (AP down, state wedged in WIFI_SYNC,
-         * recording refused). wifi_on() itself no-ops fast when the AP is
-         * already up, so the idempotent re-queue is harmless. */
-        err = wifi_request_async(true);
+        enum wifi_radio_mode target = auto_start ? WIFI_RADIO_MODE_STA :
+            (wifi_is_sta_mode() ? WIFI_RADIO_MODE_STA : WIFI_RADIO_MODE_AP);
+        uint32_t gen = 0U;
+
+        if (auto_start && !udp_push_auto_event_valid(auto_gen)) {
+            wifi_policy_unlock();
+            udp_push_window_abort_gen(auto_gen);
+            return CLIP_EVENT_INVALID;
+        }
+        err = wifi_request_mode_async_gen_auto(
+            target, auto_start ? auto_gen : 0U, &gen, NULL);
+        wifi_policy_unlock();
         if (err) {
+            if (info) {
+                info->error_code = err;
+            }
             LOG_ERR("wifi on request failed: %d", err);
             display_post_notice("WiFi Error", "Try Again");
+            if (auto_start) {
+                udp_push_window_abort_gen(auto_gen);
+            } else {
+                udp_push_window_abort();
+            }
             return CLIP_EVENT_ERROR;
+        }
+        if (info) {
+            info->wifi_gen = gen;
         }
         return CLIP_EVENT_OK;
     }
 
     case CLIP_EVENT_WIFI_OFF:
     {
+        bool ota_reason = (item != NULL &&
+                           item->wifi_off_reason == CLIP_WIFI_OFF_REASON_OTA);
+        bool reset_reason = (item != NULL &&
+                             item->wifi_off_reason == CLIP_WIFI_OFF_REASON_RESET);
+        bool revert_reason = (item != NULL &&
+                              item->wifi_off_reason == CLIP_WIFI_OFF_REASON_REVERT);
+        bool privileged = ota_reason || reset_reason;
+
+        if (revert_reason && item->wifi_gen != 0U &&
+            wifi_revert_check(item->wifi_gen) != WIFI_REVERT_APPLY) {
+            /* A newer WiFi request superseded the failed one: drop the
+             * stale revert instead of tearing down the new session. */
+            return CLIP_EVENT_OK;
+        }
+
         /* If a UDP RTC stream was riding this WiFi link, end it cleanly so
          * the audio pipeline stops and the state returns to IDLE. */
         if (from == CLIP_STATE_RECORDING && rtc_stream_session_active() &&
@@ -1191,38 +1721,35 @@ static enum clip_event_result execute_transition(enum clip_event event,
             ble_notify_state_change("IDLE", audio_get_session_id(), -1);
         }
 
-        /* Same worker handoff as WIFI_ON: wifi_off() waits on the AP
-         * disable round trip (~3 s) — not runnable on the dispatcher. */
-        if (wifi_on_pending()) {
-            /* A bring-up is queued or in flight. Either this OFF is the
-             * worker's own failure-revert for an OLDER ON (the newer ON
-             * supersedes it — executing it would tear down the newer
-             * bring-up), or a host OFF raced a bring-up. Drop the teardown
-             * but STILL COMMIT the state when nothing is actually running:
-             * returning BUSY here refused the commit and wedged the machine
-             * in WIFI_SYNC (where recording is refused) whenever a failed
-             * bring-up's revert raced a newer ON. The newer ON re-commits
-             * WIFI_SYNC itself if it succeeds, and its own revert lands
-             * afterwards if it fails. */
-            if (!wifi_ap_is_running()) {
-                LOG_INF("wifi off: bring-up pending, AP down — commit IDLE");
-                return CLIP_EVENT_OK;
-            }
+        /* An AP bring-up keeps its historical BUSY protection; an OTA-tagged
+         * or reset-transaction OFF may cancel the pending AP request. */
+        if (!wifi_force_off_request_allowed(wifi_ap_start_pending(),
+                                            privileged)) {
             LOG_INF("wifi off dropped, bring-up pending");
             return CLIP_EVENT_BUSY;
         }
-        if (!wifi_ap_is_running()) {
-            /* Pure state commit (failure-revert landing after the worker
-             * gave up): no AP to tear down. Must NOT enqueue a no-op OFF —
-             * its rc=0 would overwrite the just-broadcast failure rc
-             * before the AT waiter reads it, answering ok:true to a
-             * failed bring-up. */
+        if (!wifi_is_running() && !wifi_on_pending()) {
+            /* Already quiescent: no request generation needed. */
             return CLIP_EVENT_OK;
         }
-        err = wifi_request_async(false);
+        uint32_t gen = 0U;
+
+        err = wifi_request_mode_async_gen(WIFI_RADIO_MODE_OFF, &gen, NULL);
         if (err) {
+            if (ota_reason) {
+                ota_off_dispatched_err = err;
+            }
+            if (info) {
+                info->error_code = err;
+            }
             LOG_ERR("wifi off request failed: %d", err);
             return CLIP_EVENT_ERROR;
+        }
+        if (ota_reason) {
+            ota_off_dispatched_gen = gen;
+        }
+        if (info) {
+            info->wifi_gen = gen;
         }
         return CLIP_EVENT_OK;
     }

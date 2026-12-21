@@ -36,12 +36,16 @@
 #include "transfer.h"
 #include "ble.h"
 #include "wifi.h"
+#include "wifi_sta_cfg.h"
+#include "wifi_udp.h"
 #include "display.h"
 #include "haptic.h"
 #include "usb_cdc.h"
 #include "rtc_stream.h"
+#include "ota_wifi_policy.h"
+#include "at_cmd_policy.h"
 
-LOG_MODULE_REGISTER(at_commands, LOG_LEVEL_WRN); /* flash budget: INF kept for battery/wifi/storage/button/audio/main */
+LOG_MODULE_REGISTER(at_commands, LOG_LEVEL_ERR); /* flash budget: INF kept for battery/wifi/storage/button/audio/main */
 
 /* Delayed reboot work — allows response to be sent before rebooting */
 static struct k_work_delayable reboot_work;
@@ -49,7 +53,6 @@ static struct k_work_delayable reboot_work;
  * the AT command context. Formatting a card containing many recordings can
  * take long enough for the BLE client request to time out. */
 static struct k_work_delayable pair_reset_work;
-static bool reboot_clear_bonds;
 
 /* Set from the moment a data reset is accepted until the reboot. The event
  * dispatcher and the START/DOWNLOAD handlers refuse anything that would
@@ -63,15 +66,17 @@ bool clip_data_reset_pending(void)
 static bool log_fs_active; /* set true only once main/AT+LOG activates the backend */
 static bool log_fs_debug;  /* backend filter level is DBG (AT+LOG=debug) */
 
+static void reset_sn_snapshot(char out[33]);
+static bool reset_sn_unchanged(const char *before);
+static int wsta_stop_error_response(int stop_rc, char *response, size_t len);
+static void reset_work_reschedule(int delay_ms);
+
 static void reboot_work_handler(struct k_work *work)
 {
     /* Stop recording if active before rebooting */
     if (audio_is_recording()) {
         audio_stop_recording();
         k_sleep(K_MSEC(100));
-    }
-    if (reboot_clear_bonds) {
-        ble_clear_bonds();
     }
     /* A setter answers before its write; do not lose it to this reboot.
      * Then persist fuel gauge state so the SoC is continuous across it. */
@@ -82,63 +87,452 @@ static void reboot_work_handler(struct k_work *work)
 
 static void schedule_reboot(int delay_ms, bool clear_bonds)
 {
-    reboot_clear_bonds = clear_bonds;
-    k_work_schedule(&reboot_work, K_MSEC(delay_ms));
+    ARG_UNUSED(clear_bonds);
+    k_work_reschedule_for_queue(clip_maintenance_workq(), &reboot_work,
+                                K_MSEC(delay_ms));
 }
 
+static int wifi_stop_verified_ex(k_timeout_t wait, bool *was_busy, bool force)
+{
+    if (was_busy) {
+        *was_busy = false;
+    }
+    if (!wifi_is_running() && !wifi_on_pending()) {
+        if (clip_event_get_state() == CLIP_STATE_WIFI_SYNC) {
+            struct clip_event_result_info info = {0};
+
+            (void)clip_post_event_sync(CLIP_EVENT_WIFI_OFF, &info);
+        }
+        return 0;
+    }
+    /* Cancel an in-flight STA association/reconnect so the worker leaves it
+     * promptly and the queued OFF completes. */
+    (void)wifi_sta_abort_connecting();
+    struct clip_event_result_info info = {0};
+    int ret = force ?
+        clip_post_event_sync_reason(CLIP_EVENT_WIFI_OFF,
+                                    CLIP_WIFI_OFF_REASON_RESET, 0U, &info) :
+        clip_post_event_sync(CLIP_EVENT_WIFI_OFF, &info);
+
+    if (ret != 0 || info.result != CLIP_EVENT_OK) {
+        if (info.result == CLIP_EVENT_BUSY) {
+            if (was_busy) {
+                *was_busy = true;
+            }
+            return -EBUSY;
+        }
+        return -EIO;
+    }
+    uint32_t gen = info.wifi_gen;
+    int op_rc = 0;
+    int wret = 0;
+
+    if (gen != 0U) {
+        wret = wifi_wait_request_done(gen, wait, &op_rc);
+        if (wret == -EAGAIN) {
+            /* Timed out: cancel the target request/reconnect and fail. */
+            (void)wifi_request_cancel_gen(gen);
+            (void)wifi_sta_abort_connecting();
+            return -ETIMEDOUT;
+        }
+        if (wret == -ESTALE) {
+            /* Completed and evicted from the ring: classify by the live
+             * quiescence check below. */
+            wret = 0;
+            op_rc = 0;
+        }
+    }
+    if (!wifi_off_completion_ok(true, wret, op_rc, wifi_is_running(),
+                                wifi_on_pending())) {
+        return (wret != 0 || op_rc != 0) ? -EIO : -EBUSY;
+    }
+    return 0;
+}
+
+static int wifi_stop_verified(k_timeout_t wait, bool *was_busy)
+{
+    return wifi_stop_verified_ex(wait, was_busy, false);
+}
+
+static int wifi_udp_resume_after_config(void)
+{
+    enum wifi_radio_mode mode = wifi_get_mode();
+
+    if (!wifi_is_operational() ||
+        (mode != WIFI_RADIO_MODE_AP && mode != WIFI_RADIO_MODE_STA)) {
+        return 0;
+    }
+    return wifi_udp_start(mode == WIFI_RADIO_MODE_STA);
+}
+
+/* The reset worker is bound to one transaction identity: a late work item
+ * scheduled for an old (op, gen) must never drive a newer transaction. */
+static atomic_t pair_reset_target_gen = ATOMIC_INIT(0);
+static atomic_t pair_reset_target_op = ATOMIC_INIT(0);
+
+/* SD erase authorization is scoped to the boot/command that confirmed it:
+ * only an explicit AT+PAIR=reset / AT+FACTORY=confirm in this boot arms the
+ * generation. A reboot clears it (RAM), so a persisted transaction whose SD
+ * phase never completed parks as MISMATCH and needs manual re-confirmation
+ * even if the card fingerprint would match (same-content card swap). */
+static atomic_t reset_sd_auth_gen = ATOMIC_INIT(0);
+
+static void reset_sd_auth_arm(uint32_t gen)
+{
+    atomic_set(&reset_sd_auth_gen, (atomic_val_t)gen);
+}
+
+static bool reset_sd_boot_authorized(uint32_t gen)
+{
+    return gen != 0U && (uint32_t)atomic_get(&reset_sd_auth_gen) == gen;
+}
+
+static void reset_sd_auth_clear(uint32_t gen)
+{
+    if (reset_sd_boot_authorized(gen)) {
+        atomic_set(&reset_sd_auth_gen, 0);
+    }
+}
+
+static void reset_work_target_set(uint32_t gen, uint8_t op)
+{
+    atomic_set(&pair_reset_target_gen, (atomic_val_t)gen);
+    atomic_set(&pair_reset_target_op, (atomic_val_t)op);
+}
+
+static void reset_work_reschedule_for(int delay_ms, uint32_t gen, uint8_t op)
+{
+    reset_work_target_set(gen, op);
+    (void)k_work_reschedule_for_queue(clip_maintenance_workq(),
+                                      &pair_reset_work, K_MSEC(delay_ms));
+}
+
+static void reset_work_reschedule(int delay_ms)
+{
+    (void)k_work_reschedule_for_queue(clip_maintenance_workq(),
+                                      &pair_reset_work, K_MSEC(delay_ms));
+}
+
+/* Clear every BLE bond and verify the persisted key records are gone
+ * (bt_unpair ignores the settings delete error). */
+static int reset_clear_bonds_verified(void)
+{
+    int err = -1;
+
+    for (int i = 0; i < 3; i++) {
+        err = ble_clear_bonds();
+        if (err == 0) {
+            break;
+        }
+        k_sleep(K_MSEC(50));
+    }
+    if (err == 0) {
+        for (int i = 0; i < 3; i++) {
+            err = settings_save();
+            if (err == 0) {
+                break;
+            }
+            k_sleep(K_MSEC(50));
+        }
+    }
+    return err;
+}
+
+/* Idempotent, crash-recoverable reset worker. The transaction record holds
+ * op/gen/phase; every step re-runs safely after a power cut. Only the
+ * holder of (op, gen) may advance/finish it. */
+/* Firmware wiring for the pure reset SD step (reset_txn_policy.c): real
+ * disk-layer probe, persisted media identity, explicit format and the
+ * boot-scoped RAM authorization (reset_sd_auth_gen, atomic). */
+struct reset_sd_fw_ctx {
+    uint32_t gen;
+    uint8_t op;
+};
+
+static int reset_sd_fw_probe(void *user, bool *present, uint32_t *fp)
+{
+    ARG_UNUSED(user);
+    return storage_probe_media(present, fp);
+}
+
+static int reset_sd_fw_set_media(void *user, uint8_t media, uint32_t fp)
+{
+    struct reset_sd_fw_ctx *c = user;
+
+    return config_reset_txn_set_sd_media(c->gen, c->op, media, fp);
+}
+
+static int reset_sd_fw_set_no_card(void *user, bool no_card)
+{
+    struct reset_sd_fw_ctx *c = user;
+
+    return config_reset_txn_set_sd_no_card(c->gen, c->op, no_card);
+}
+
+static int reset_sd_fw_format(void *user)
+{
+    ARG_UNUSED(user);
+    clip_log_fs_disable();
+    int rc = storage_format_card();
+
+    if (rc != 0 && rc != -ENODEV) {
+        LOG_ERR("reset erase %d", rc);
+    }
+    return rc;
+}
+
+static void reset_sd_fw_notify_mismatch(void *user)
+{
+    ARG_UNUSED(user);
+    ble_notify_event("reset", "sd_media_mismatch");
+}
+
+static bool reset_sd_fw_auth_ok(void *user, uint32_t gen)
+{
+    ARG_UNUSED(user);
+    return reset_sd_boot_authorized(gen);
+}
+
+static void reset_sd_fw_auth_revoke(void *user, uint32_t gen)
+{
+    ARG_UNUSED(user);
+    reset_sd_auth_clear(gen);
+}
+
+static int reset_sd_authorize_and_format(uint32_t gen, uint8_t op,
+                                         struct clip_reset_txn *txn,
+                                         bool *no_card_out)
+{
+    struct reset_sd_fw_ctx ctx = {
+        .gen = gen,
+        .op = op,
+    };
+    const struct reset_sd_step_ops ops = {
+        .probe = reset_sd_fw_probe,
+        .set_media = reset_sd_fw_set_media,
+        .set_no_card = reset_sd_fw_set_no_card,
+        .format = reset_sd_fw_format,
+        .notify_mismatch = reset_sd_fw_notify_mismatch,
+        .auth_ok = reset_sd_fw_auth_ok,
+        .auth_revoke = reset_sd_fw_auth_revoke,
+    };
+
+    return reset_sd_authorize_and_format_policy(txn, gen, op, no_card_out,
+                                                &ops, &ctx);
+}
+
+/* Idempotent, crash-recoverable reset worker. The transaction record holds
+ * op/gen/phase + authorized SD media identity; every step re-runs safely
+ * after a power cut. Only the holder of (op, gen) may advance/finish it. */
 static void pair_reset_work_handler(struct k_work *work)
 {
-    int err;
+    struct clip_reset_txn txn;
+    int err = 0;
+    char sn_before[33];
 
     ARG_UNUSED(work);
 
-    int64_t start = k_uptime_get();
+    if (!config_reset_txn_get(&txn) ||
+        (txn.op != CLIP_RESET_PAIR && txn.op != CLIP_RESET_FACTORY)) {
+        return;
+    }
+    uint32_t want_gen = (uint32_t)atomic_get(&pair_reset_target_gen);
+    uint8_t want_op = (uint8_t)atomic_get(&pair_reset_target_op);
 
-    /* Nothing can start a recording once the reset is pending. One that was
-     * already in its start window when the command arrived is stopped here,
-     * before the card goes away from under the microphone. */
+    if (want_gen != 0U && (txn.gen != want_gen || txn.op != want_op)) {
+        /* Late callback for a previous transaction: self-abandon without
+         * touching the current one. */
+        return;
+    }
+    if (want_gen == 0U) {
+        reset_work_target_set(txn.gen, txn.op);
+    }
+    uint8_t op = txn.op;
+    uint32_t gen = txn.gen;
+
+    /* Record whether the factory SN was programmed and preserve it in the
+     * independent A/B pair BEFORE any destructive step. An empty
+     * (unprogrammed) SN is allowed to stay empty. */
+    reset_sn_snapshot(sn_before);
+    if (sn_before[0] != '\0' &&
+        (config_sn_ensure_backup(sn_before) != 0 ||
+         !config_sn_backup_matches(sn_before))) {
+        (void)0;
+        err = -EIO;
+        goto fail;
+    }
+
+    /* Nothing can start a recording once the reset is pending. */
     if (audio_is_recording() || audio_start_pending()) {
         audio_stop_recording();
-        for (int i = 0; i < 50 && (audio_is_recording() || audio_start_pending()); i++) {
+        for (int i = 0; i < 50 &&
+                        (audio_is_recording() || audio_start_pending()); i++) {
             k_sleep(K_MSEC(100));
+        }
+        if (audio_is_recording() || audio_start_pending()) {
+            err = -EBUSY;
+            goto fail;
         }
     }
 
-    /* The bonds go first, here and not in the command handler: bt_unpair()
-     * disconnects the peer, and the reply to AT+PAIR=reset has to go out
-     * before that. Cleared in the handler, the reply was sent into a link
-     * that was already gone, and no BLE client ever saw it. */
-    err = ble_clear_bonds();
-    if (err != 0) {
-        LOG_DBG("pair reset: clear bonds %d", err);
-    } else if (settings_save() != 0) {
-        LOG_DBG("pair reset: persist cleared bonds");
+    if (wifi_is_running() || wifi_on_pending() ||
+        clip_event_get_state() == CLIP_STATE_WIFI_SYNC) {
+        err = wifi_stop_verified_ex(K_SECONDS(10), NULL, true);
+        if (err != 0) {
+            (void)0;
+            goto fail;
+        }
     }
-    int64_t bonds_ms = k_uptime_get() - start;
+    (void)wifi_sta_token_clear();
+    wifi_udp_invalidate_requests();
 
-    /* Rebuild the settings file system while the user already accepts a
-     * full reset: unpair clears bonds and wipes the SD card here, so the
-     * rebuild (which loses bonds) costs nothing visible, and the unsynced
-     * flag resetting to false is CORRECT — the recordings are gone too.
-     * This heals the bloated/garbage settings file that makes every save
-     * a multi-second full-file rewrite (slow poweroff / self-reboot). */
-    if (config_reformat_settings() == 0) {
-        /* Fuel-gauge state lives in the wiped file: re-persist it. */
+    /* CONFIG step: wipe credentials/defaults. The LittleFS settings rebuild
+     * for PAIR is deferred until after SD and BONDS, so the persisted reset
+     * txn/marker survives every sensitive step and the reformat window can
+     * no longer lose an un-erased card/bond (they are already gone). */
+    if (txn.phase < CLIP_RESET_PHASE_CONFIG) {
+        if (op == CLIP_RESET_PAIR) {
+            err = config_clear_owner_credentials();
+            if (err != 0) {
+                (void)0;
+                goto fail;
+            }
+        } else {
+            err = config_factory_reset();
+            if (err != 0) {
+                (void)0;
+                goto fail;
+            }
+        }
+        err = config_reset_txn_advance(gen, op, CLIP_RESET_PHASE_CONFIG);
+        if (err != 0) {
+            goto fail;
+        }
+        txn.phase = CLIP_RESET_PHASE_CONFIG;
+    }
+
+    /* SD step: authorized media identity, no-card recorded explicitly,
+     * timeout/EIO retried (never called "no card"), swapped card refused. */
+    if (txn.phase < CLIP_RESET_PHASE_SD) {
+        bool sd_no_card = false;
+
+        err = reset_sd_authorize_and_format(gen, op, &txn, &sd_no_card);
+        if (err != 0) {
+            goto fail;
+        }
+        err = config_reset_txn_advance(gen, op, CLIP_RESET_PHASE_SD);
+        if (err != 0) {
+            goto fail;
+        }
+        txn.phase = CLIP_RESET_PHASE_SD;
+    }
+
+    /* BONDS step: cleared and verified persistent before moving on. */
+    if (txn.phase < CLIP_RESET_PHASE_BONDS) {
+        err = reset_clear_bonds_verified();
+        if (err != 0) {
+            (void)0;
+            goto fail;
+        }
+        err = config_reset_txn_advance(gen, op, CLIP_RESET_PHASE_BONDS);
+        if (err != 0) {
+            goto fail;
+        }
+        txn.phase = CLIP_RESET_PHASE_BONDS;
+    }
+
+    /* PAIR rebuilds the settings filesystem LAST, after credentials, SD,
+     * bonds and SN are all handled: the persisted txn/marker is rewritten
+     * first by config_reformat_settings(), and a power cut in the rebuild
+     * window can no longer leave un-wiped bonds/card behind. */
+    if (op == CLIP_RESET_PAIR) {
+        if (sn_before[0] != '\0' &&
+            (config_sn_ensure_backup(sn_before) != 0 ||
+             !config_sn_backup_matches(sn_before))) {
+            (void)0;
+            err = -EIO;
+            goto fail;
+        }
+        err = config_reformat_settings();
+        if (err != 0) {
+            (void)0;
+            goto fail;
+        }
         battery_save_fg_state();
     }
 
-    int64_t settings_ms = k_uptime_get() - start - bonds_ms;
-    err = storage_format_card();
-    if (err != 0 && err != -ENODEV) {
-        LOG_DBG("SD erase (pair reset) %d", err);
+    /* SN: unchanged in RAM AND the independent A/B pair matches. */
+    if (!reset_sn_unchanged(sn_before) ||
+        config_sn_ensure_backup(sn_before) != 0 ||
+        !config_sn_backup_matches(sn_before)) {
+        (void)0;
+        err = -EIO;
+        goto fail;
     }
-    LOG_DBG("pair reset: bonds %d ms, settings rebuilt %d ms, card erased %d ms (%d)",
-            (int)bonds_ms, (int)settings_ms,
-            (int)(k_uptime_get() - start - bonds_ms - settings_ms), err);
 
-    /* The AT reply went out before this worker started. Reboot only after
-     * the bonds, the settings and the card are done. */
+    err = config_reset_txn_advance(gen, op, CLIP_RESET_PHASE_DONE);
+    if (err != 0) {
+        goto fail;
+    }
+    err = config_reset_txn_finish(gen, op);
+    if (err != 0) {
+        goto fail;
+    }
+    reset_sd_auth_clear(gen);
+    atomic_set(&data_reset_pending, 0);
+    ble_notify_event("reset",
+                     op == CLIP_RESET_FACTORY ? "factory_done" : "pair_done");
     schedule_reboot(500, false);
+    return;
+
+fail:
+    if (!config_reset_txn_owned(op, gen)) {
+        /* Someone else advanced/finished/aborted the transaction. */
+        reset_sd_auth_clear(gen);
+        return;
+    }
+    if (err == -EAGAIN) {
+        /* Media mismatch: keep the gate closed and park; an explicit
+         * re-issued reset command sets REAUTH to authorize the current card. */
+        display_post_error("Reset Failed", "Card Changed");
+        reset_work_reschedule(5000);
+        return;
+    }
+    display_post_error("Reset Failed", "Try Again");
+    reset_work_reschedule(2000);
+}
+
+void at_commands_reset_resume(void)
+{
+    struct clip_reset_txn txn;
+
+    if (config_reset_txn_is_quarantined()) {
+        /* Corrupt/unknown persisted transaction: keep the gate closed
+         * without guessing an operation. Recovery is an explicit owner
+         * AT+FACTORY=confirm or AT+PAIR=reset. */
+        atomic_set(&data_reset_pending, 1);
+        return;
+    }
+    if (!config_reset_txn_get(&txn)) {
+        return;
+    }
+    if (txn.op == CLIP_RESET_PAIR || txn.op == CLIP_RESET_FACTORY) {
+        atomic_set(&data_reset_pending, 1);
+        /* Boot scope: reset_sd_auth_gen is 0 after every reset. Park an
+         * unfinished SD phase as MISMATCH and never let the resumed worker
+         * format without a fresh explicit user command. */
+        struct clip_reset_txn parked = txn;
+
+        if (clip_reset_txn_park_sd_for_boot(&parked)) {
+            if (config_reset_txn_set_sd_media(txn.gen, txn.op,
+                                              CLIP_RESET_SD_MEDIA_MISMATCH,
+                                              0U) == 0) {
+                txn.sd_media = CLIP_RESET_SD_MEDIA_MISMATCH;
+                txn.sd_media_fp = 0U;
+            }
+        }
+        reset_work_reschedule_for(100, txn.gen, txn.op);
+    }
 }
 
 /* Helper: Extract integer from string */
@@ -189,6 +583,18 @@ static int create_json_response(bool success, const char *message,
         return n + 2;
     }
     return AT_ERR_NOMEM;
+}
+
+static bool at_ctx_owner_ok(const struct at_cmd_ctx *ctx)
+{
+    return ctx == NULL || ctx->owner_gen == 0U ||
+           at_server_is_owner(ctx->owner_gen);
+}
+
+static int at_owner_lost(char *response, size_t len)
+{
+    return create_json_response(false, "Owner reset in progress", NULL,
+                                response, len);
 }
 
 /*
@@ -560,6 +966,9 @@ static int cmd_time_handler(struct at_cmd_ctx *ctx, char *response, size_t len)
         c->time.restored = false;   /* live sync arrived */
 
         /* Save to storage */
+        if (!at_ctx_owner_ok(ctx)) {
+            return at_owner_lost(response, len);
+        }
         config_set_time_ymd(year, month, day, hour, min, sec);
 
         char data[64];
@@ -655,6 +1064,9 @@ static int cmd_mode_handler(struct at_cmd_ctx *ctx, char *response, size_t len)
         }
 
         c->config.mode = mode;
+        if (!at_ctx_owner_ok(ctx)) {
+            return at_owner_lost(response, len);
+        }
         config_set_mode(mode);
 
         char data[32];
@@ -815,6 +1227,9 @@ static int cmd_brightness_handler(struct at_cmd_ctx *ctx, char *response, size_t
         }
 
         c->config.oled_brightness = brightness;
+        if (!at_ctx_owner_ok(ctx)) {
+            return at_owner_lost(response, len);
+        }
         config_set_oled_brightness(brightness);
         clip_display_set_brightness((uint8_t)brightness);
 
@@ -857,11 +1272,106 @@ static int cmd_poweroff_handler(struct at_cmd_ctx *ctx, char *response, size_t l
     return ret;
 }
 
+/* Copy the factory SN for preservation assertions during destructive reset. */
+static void reset_sn_snapshot(char out[33])
+{
+    const char *sn = config_get_sn();
+
+    memset(out, 0, 33);
+    if (sn != NULL) {
+        size_t n = strnlen(sn, 32);
+
+        memcpy(out, sn, n);
+    }
+}
+
+static bool reset_sn_unchanged(const char *before)
+{
+    return strcmp(before, config_get_sn()) == 0;
+}
+
+/* Erase has not started (phase PREPARED): safe to roll back and release the
+ * gate. If even the persisted rollback fails, keep the gate and let the
+ * reset worker converge fail-closed (never soft-brick). */
+/* A repeated reset command while the matching transaction is pending is
+ * the controlled retry path: a media mismatch is explicitly re-authorized
+ * (authorizes formatting the card now present) and the worker resumes. */
+static int reset_pending_repeat(struct clip_reset_txn *txn)
+{
+    if (txn->sd_media == CLIP_RESET_SD_MEDIA_MISMATCH) {
+        int rc = config_reset_txn_sd_reauthorize(txn->gen, txn->op);
+
+        if (rc != 0) {
+            /* Fail-closed: without the persisted REAUTH the RAM
+             * authorization stays revoked and the command must not report
+             * success. */
+            reset_sd_auth_clear(txn->gen);
+            return rc;
+        }
+    }
+    /* An explicit user re-issue in this boot re-authorizes the card now in
+     * the slot (the worker still verifies presence/readability/fingerprint). */
+    reset_sd_auth_arm(txn->gen);
+    reset_work_reschedule_for(100, txn->gen, txn->op);
+    return 0;
+}
+
+/* Explicit repeat while pending: true means accepted (caller replies pending
+ * ok); false means an error reply was written (caller returns 0). */
+static bool reset_pending_repeat_reply(struct clip_reset_txn *txn,
+                                       char *response, size_t len)
+{
+    if (reset_pending_repeat(txn) != 0) {
+        (void)create_json_response(false, "Reset failed", NULL, response,
+                                   len);
+        return false;
+    }
+    return true;
+}
+
+static void reset_arm_failure(uint32_t gen, uint8_t op)
+{
+    if (config_reset_txn_disarm(gen, op) == 0) {
+        reset_sd_auth_clear(gen);
+        atomic_set(&data_reset_pending, 0);
+        return;
+    }
+    (void)0;
+    reset_work_reschedule(100);
+}
+
 /* FACTORY Command Handler - Factory reset */
 static int cmd_factory_handler(struct at_cmd_ctx *ctx, char *response, size_t len)
 {
     if (reject_if_usb_msc(response, len)) {
         return 0;
+    }
+    if (config_owner_reset_active() && !config_reset_txn_is_quarantined()) {
+        struct clip_reset_txn txn;
+
+        if (config_reset_txn_get(&txn) &&
+            txn.op == CLIP_RESET_FACTORY) {
+            if (!reset_pending_repeat_reply(&txn, response, len)) {
+                return 0;
+            }
+            return create_json_response(true, "Factory reset pending",
+                                        "{\"rebooting\":true,\"pending\":true}",
+                                        response, len);
+        }
+        if (config_reset_txn_get(&txn) && txn.op == CLIP_RESET_PAIR) {
+            if (!reset_pending_repeat_reply(&txn, response, len)) {
+                return 0;
+            }
+            return create_json_response(true, "Pair reset pending",
+                                        "{\"rebooting\":true,\"sd_erase\":\"pending\"}",
+                                        response, len);
+        }
+        return create_json_response(false, "Owner reset in progress", NULL,
+                                    response, len);
+    }
+    if (clip_data_reset_pending() && !config_reset_txn_is_quarantined()) {
+        return create_json_response(false, "Data reset in progress, wait for the reboot",
+                                    NULL, response, len);
     }
 
     /* Check for confirmation parameter */
@@ -883,75 +1393,142 @@ static int cmd_factory_handler(struct at_cmd_ctx *ctx, char *response, size_t le
     }
 
     /* Destructive guard: formatting under an active recording/transfer
-     * fails (f_mkfs on a held volume) — and previously still replied
-     * ok:true while the erase was silently skipped. */
+     * fails (f_mkfs on a held volume). */
     if (audio_is_recording() || audio_start_pending() || transfer_is_active()) {
         return create_json_response(false, "Recording or transfer active, stop first",
                                     NULL, response, len);
     }
 
-    /* The format runs right here while the event thread keeps dispatching
-     * button presses: from now on no recording may start. */
+    /* Crash-recoverable transaction: persist op/gen/phase FIRST, then stop
+     * the radio with forced-OFF semantics and verify it is actually off. */
+    uint32_t gen = 0U;
+    if (config_reset_txn_begin(CLIP_RESET_FACTORY, &gen) != 0) {
+        return create_json_response(false, "Reset failed", NULL,
+                                    response, len);
+    }
+    reset_sd_auth_arm(gen);
+    reset_work_target_set(gen, CLIP_RESET_FACTORY);
     atomic_set(&data_reset_pending, 1);
+    int stop_rc = wifi_stop_verified_ex(K_SECONDS(20), NULL, true);
+    if (stop_rc != 0) {
+        reset_arm_failure(gen, CLIP_RESET_FACTORY);
+        return wsta_stop_error_response(stop_rc, response, len);
+    }
+    if (audio_is_recording() || audio_start_pending() || transfer_is_active()) {
+        reset_arm_failure(gen, CLIP_RESET_FACTORY);
+        return create_json_response(false, "Recording or transfer active, stop first",
+                                    NULL, response, len);
+    }
 
-    /* Perform factory reset (clear LittleFS config) */
+    (void)wifi_sta_token_clear();
+    wifi_udp_invalidate_requests();
+
+    /* Perform factory reset (wipes owner credentials + LittleFS config,
+     * rotates the AP password, preserves the factory SN backups). */
     int err = config_factory_reset();
     if (err) {
-        atomic_clear(&data_reset_pending);
-        return create_json_response(false, "Factory reset failed", NULL, response, len);
+        LOG_ERR("Factory reset: config %d", err);
+        reset_work_reschedule(2000);
+        return create_json_response(false, "Factory reset incomplete, retrying",
+                                    NULL, response, len);
+    }
+    err = config_reset_txn_advance(gen, CLIP_RESET_FACTORY,
+                                   CLIP_RESET_PHASE_CONFIG);
+    if (err != 0) {
+        (void)0;
+        reset_work_reschedule(2000);
+        return create_json_response(false, "Factory reset incomplete, retrying",
+                                    NULL, response, len);
     }
 
-    /* Release the SD log file before formatting: the FS log backend holds
-     * /SD:/LOG open, so fs_unmount fails and f_mkfs runs on a still-mounted
-     * volume. clip_log_fs_disable() also waits for the file to close. */
-    clip_log_fs_disable();
+    /* SD, bonds, SN verification and final marker removal run in the
+     * worker after the reply (bt_unpair drops the link this reply travels
+     * on; the SD erase needs the same media-identity / retry logic as
+     * PAIR). The reply reports accepted/pending, never "completed". */
+    int wres = k_work_reschedule_for_queue(clip_maintenance_workq(),
+                                           &pair_reset_work, K_MSEC(500));
 
-    /* Format SD card (clear FATFS recordings) */
-    err = storage_format_card();
-
-    if (err) {
-        /* Format failed: settings were already reset, but the SD erase did
-         * NOT happen. Reply failure and do NOT clear bonds or reboot — the
-         * half-reset state stays visible and the recordings are provably
-         * intact (previously this replied ok:true and continued). */
-        LOG_ERR("Factory reset: SD format %d", err);
-        /* No reboot follows this failure: the device stays usable. */
-        atomic_clear(&data_reset_pending);
-        return create_json_response(false,
-            "Factory reset failed (SD format) — recordings NOT erased",
-            NULL, response, len);
+    if (wres < 0) {
+        reset_work_reschedule(100);
+        return create_json_response(false, "Failed to schedule reset worker",
+                                    NULL, response, len);
     }
+    char data[64];
 
-    /* Send response before clearing bonds (which may drop BLE link) */
-    int ret = create_json_response(true, "Factory reset complete, rebooting...",
-                                   NULL, response, len);
-
-    /* Schedule: clear bonds then reboot */
-    schedule_reboot(500, true);
-
-    return ret;
+    snprintf(data, sizeof(data),
+             "{\"rebooting\":true,\"pending\":true,\"sd_erased\":\"pending\"}");
+    return create_json_response(true,
+        "Factory reset accepted, rebooting...", data, response, len);
 }
 
 /* AT+WIFI=off and AT+WSTA=off sent over UDP: the reply travels over the
- * WiFi the command turns off, so after the teardown it never arrives. The
- * handler answers first and the teardown runs here, on the AT server thread,
- * as soon as the response is out. */
-static bool wifi_off_back_to_ap;   /* AT+WSTA=off: the next AT+WIFI=on is AP again */
-
-static void wifi_off_after_reply(void)
+ * WiFi the command turns off, so the handler answers first and the teardown
+ * runs on the AT server thread as soon as the response is out. The action
+ * carries the Wi-Fi session generation captured at command time and is
+ * executed only when the reply was delivered, the owner/epoch is still valid
+ * and that exact session is still the live one (never a newer session). */
+static void wifi_off_after_reply(const struct at_cmd_ctx *ctx)
 {
-    struct clip_event_result_info info;
-
     k_sleep(K_MSEC(300));   /* the datagram leaves the radio first */
-    if (clip_post_event_sync(CLIP_EVENT_WIFI_OFF, &info) == 0) {
-        wifi_wait_ops_done(K_SECONDS(10));
+
+    bool owner_ok = at_server_is_owner(ctx->owner_gen);
+    enum wifi_radio_mode mode = wifi_get_mode();
+    bool mode_matches = (ctx->after_kind == 2) ?
+        (mode == WIFI_RADIO_MODE_STA) : (mode == WIFI_RADIO_MODE_AP);
+    bool operational = wifi_is_operational();
+
+    if (ctx->transport_type == TRANSPORT_TYPE_UDP &&
+        !wifi_udp_request_valid(ctx->udp_epoch, ctx->udp_ip, ctx->udp_port)) {
+        (void)0;
+        return;
     }
-    if (wifi_ap_is_running()) {
-        LOG_WRN("wifi off after reply: still running");
+    if (!wifi_after_reply_off_allowed(true, owner_ok, ctx->after_wifi_gen,
+                                      wifi_session_gen(), operational,
+                                      mode_matches)) {
+        (void)0;
+        return;
     }
-    if (wifi_off_back_to_ap) {
-        wifi_off_back_to_ap = false;
+    /* Enqueue atomically against the exact session/mode that was captured;
+     * a newer session is never torn down. */
+    uint32_t gen = 0U;
+    int req_rc = wifi_request_off_for_session(
+        ctx->after_wifi_gen,
+        (ctx->after_kind == 2) ? WIFI_RADIO_MODE_STA : WIFI_RADIO_MODE_AP,
+        &gen);
+
+    if (req_rc != 0) {
+        (void)0;
+        return;
+    }
+    int op_rc = 0;
+    int wret = wifi_wait_request_done(gen, K_SECONDS(15), &op_rc);
+
+    if (wret == -EAGAIN) {
+        (void)wifi_request_cancel_gen(gen);
+        (void)wifi_sta_abort_connecting();
+        (void)0;
+        return;
+    }
+    if (wret == -ESTALE) {
+        wret = 0;
+        op_rc = 0;
+    }
+    if (!wifi_off_completion_ok(true, wret, op_rc, wifi_is_running(),
+                                wifi_on_pending())) {
+        (void)0;
+        return;
+    }
+    /* Only after the radio is confirmed off change the token/mode and
+     * converge a WIFI_SYNC top-level state back to IDLE. */
+    wifi_sta_token_clear();
+    if (ctx->after_kind == 2) {
         wifi_set_mode_sta(false);
+    }
+    if (clip_event_get_state() == CLIP_STATE_WIFI_SYNC &&
+        !wifi_is_running() && !wifi_on_pending()) {
+        struct clip_event_result_info info = {0};
+
+        (void)clip_post_event_sync(CLIP_EVENT_WIFI_OFF, &info);
     }
 }
 
@@ -961,62 +1538,83 @@ static void wifi_off_after_reply(void)
  * AT+WSTA=on             Connect with the stored credentials
  * AT+WSTA=off            Disconnect; the mode falls back to AP (AT+WIFI)
  * AT+WSTA?               Status (running, ssid, LAN ip, port)
- *
- * Why a separate command: AT+WIFI keeps its exact AP-only contract (legacy
- * clients are untouched); only additive JSON keys ("mode") were added there.
- * The whole event/state-machine/worker flow is shared with AP mode — the
- * dispatcher still commits WIFI_SYNC, the worker still runs wifi_on(), and
- * wifi_on() branches on the mode set here.
  */
+static int wsta_ok_response(char *response, size_t len, const char *token)
+{
+    char data[256];
+
+    snprintf(data, sizeof(data),
+             "{\"mode\":\"sta\",\"ssid\":\"%s\",\"ip\":\"%s\",\"port\":%d,"
+             "\"auth_required\":true,\"token\":\"%s\"}",
+             config_get_wifi_sta_ssid(), wifi_get_ip_address(),
+             WIFI_AP_UDP_PORT, token ? token : "");
+    return create_json_response(true, NULL, data, response, len);
+}
+
+static int wsta_stop_error_response(int stop_rc, char *response, size_t len)
+{
+    if (stop_rc == -EBUSY) {
+        return create_json_response(false, "WiFi busy", NULL,
+                                    response, len);
+    }
+    if (stop_rc == -ETIMEDOUT) {
+        return create_json_response(false, "WiFi busy", NULL,
+                                    response, len);
+    }
+    return create_json_response(false, "Failed to stop WiFi", NULL, response, len);
+}
+
 static int cmd_wsta_handler(struct at_cmd_ctx *ctx, char *response, size_t len)
 {
-    if (ctx->type == AT_CMD_TYPE_SET || ctx->type == AT_CMD_TYPE_EXEC) {
-        char args[128];
+    size_t alen = ctx->args ? strlen(ctx->args) : 0U;
+    uint32_t ps_ms = 0U;
+    enum wifi_sta_wsta_kind kind =
+        wifi_sta_cfg_classify_wsta_args(ctx->args, alen, &ps_ms);
 
-        if (!ctx->args || strlen(ctx->args) == 0) {
+    if (ctx->type == AT_CMD_TYPE_SET || ctx->type == AT_CMD_TYPE_EXEC) {
+        if (kind == WIFI_STA_WSTA_QUERY) {
             return create_json_response(false, "Usage: AT+WSTA=<ssid>,<psk> | on | off", NULL, response, len);
         }
-        strncpy(args, ctx->args, sizeof(args) - 1);
-        args[sizeof(args) - 1] = '\0';
-
-        char arg[16];
-        strncpy(arg, args, sizeof(arg) - 1);
-        arg[sizeof(arg) - 1] = '\0';
-        for (char *p = arg; *p; p++) {
-            if (*p >= 'A' && *p <= 'Z') {
-                *p = *p - 'A' + 'a';
-            }
+        if (config_owner_reset_active()) {
+            return create_json_response(false, "Owner reset in progress", NULL, response, len);
         }
-
-        bool want_connect = false;
-        bool have_creds = false;
-
+        if (clip_data_reset_pending()) {
+            return create_json_response(false, "Data reset in progress, wait for the reboot",
+                                        NULL, response, len);
+        }
+        if (!at_server_is_owner(ctx->owner_gen)) {
+            return create_json_response(false, "Owner reset in progress", NULL,
+                                        response, len);
+        }
         /* Diagnostics (there is no console in the field). */
-        if (strcmp(arg, "scan") == 0) {
+        if (kind == WIFI_STA_WSTA_SCAN) {
             char out[176];
             char data[224];
 
+            if (ota_wifi_start_blocked(clip_event_ota_in_progress(),
+                                       clip_event_ota_pending(),
+                                       clip_event_ota_wifi_fence())) {
+                return create_json_response(false, "WiFi busy (OTA)", NULL,
+                                            response, len);
+            }
             wifi_scan_probe(out, sizeof(out));
             snprintf(data, sizeof(data), "{\"scan\":\"%s\"}", out);
             return create_json_response(true, NULL, data, response, len);
         }
-        /* ps<ms>, digits only: a network whose name starts with "ps"
-         * (AT+WSTA=ps-home,<psk>) is still a network. */
-        if (strncmp(arg, "ps", 2) == 0 && arg[2] != '\0' &&
-            strspn(args + 2, "0123456789") == strlen(args + 2)) {
-            /* 0 disables power save, otherwise the stay-awake time
-             * after a TX. Takes effect at the next association. */
-            char data[96];
-            long v = strtol(arg + 2, NULL, 10);
+        if (kind == WIFI_STA_WSTA_PS) {
+            char data[48];
 
-            if (v < 0 || v > 10000) {
+            if (!wifi_sta_cfg_ps_timeout_valid(ps_ms)) {
                 return create_json_response(false, "Usage: AT+WSTA=ps<ms 0-10000>", NULL, response, len);
             }
+            unsigned int applied = wifi_sta_ps_config((unsigned)ps_ms);
+
+            (void)wifi_sta_apply_ps();
             snprintf(data, sizeof(data), "{\"ps_timeout_ms\":%u}",
-                     (unsigned)wifi_sta_ps_config((unsigned)v));
+                     (unsigned)applied);
             return create_json_response(true, NULL, data, response, len);
         }
-        if (strcmp(arg, "diag") == 0) {
+        if (kind == WIFI_STA_WSTA_DIAG) {
             size_t heap_free = 0, heap_max = 0;
             uint16_t ev_conn = 0, ev_disc = 0, ev_addr = 0;
             int conn_ms = 0;
@@ -1040,153 +1638,284 @@ static int cmd_wsta_handler(struct at_cmd_ctx *ctx, char *response, size_t len)
                      (unsigned)fault_record_resetreas(), fault_record_get());
             return create_json_response(true, NULL, data, response, len);
         }
+        if (kind == WIFI_STA_WSTA_CLEAR) {
+            bool sta_active = wifi_sta_is_active();
+            bool any_running = wifi_is_running() || wifi_on_pending();
 
-        if (strcmp(arg, "off") == 0 || strcmp(arg, "0") == 0) {
-            if (wifi_ap_is_running()) {
-                if (ctx->transport_type == TRANSPORT_TYPE_UDP) {
-                    wifi_off_back_to_ap = true;
-                    ctx->after_reply = wifi_off_after_reply;
-                    return create_json_response(true, NULL, "{\"mode\":\"ap\"}",
-                                                response, len);
-                }
-                struct clip_event_result_info info;
-                int ret = clip_post_event_sync(CLIP_EVENT_WIFI_OFF, &info);
-                if (ret == 0) {
-                    wifi_wait_ops_done(K_SECONDS(10));
+            (void)udp_push_cancel_auto();
+            bool need_stop = any_running &&
+                (sta_active ||
+                 (wifi_get_mode() == WIFI_RADIO_MODE_STA && any_running));
+
+            if (need_stop) {
+                int stop_rc = wifi_stop_verified(K_SECONDS(20), NULL);
+
+                if (stop_rc != 0) {
+                    return wsta_stop_error_response(stop_rc, response, len);
                 }
             }
+            wifi_set_mode_sta(false);
+            wifi_sta_token_clear();
+            if (config_clear_wifi_sta() != 0) {
+                return create_json_response(false, "Failed to clear credentials", NULL, response, len);
+            }
+            return create_json_response(true, NULL,
+                                        "{\"configured\":false,\"mode\":\"ap\"}",
+                                        response, len);
+        }
+
+        bool want_connect = false;
+        bool new_creds = false;
+
+        if (kind == WIFI_STA_WSTA_OFF) {
+            bool had_auto = udp_push_cancel_auto();
+
+            if (ctx->transport_type == TRANSPORT_TYPE_UDP) {
+                if (wifi_is_operational() &&
+                    wifi_get_mode() == WIFI_RADIO_MODE_STA) {
+                    ctx->after_kind = 2;
+                    ctx->after_wifi_gen = wifi_session_gen();
+                    ctx->after_reply = wifi_off_after_reply;
+                } else if (!had_auto || (!wifi_is_running() &&
+                                         !wifi_on_pending())) {
+                    wifi_set_mode_sta(false);
+                    wifi_sta_token_clear();
+                }
+                return create_json_response(true, NULL, "{\"mode\":\"ap\"}",
+                                            response, len);
+            }
+            if (wifi_is_running() || wifi_on_pending()) {
+                int stop_rc = wifi_stop_verified(K_SECONDS(20), NULL);
+
+                if (stop_rc != 0) {
+                    return wsta_stop_error_response(stop_rc, response, len);
+                }
+            }
+            wifi_sta_token_clear();
             wifi_set_mode_sta(false);   /* AT+WIFI=on is AP again */
             return create_json_response(true, NULL, "{\"mode\":\"ap\"}", response, len);
-        } else if (strcmp(arg, "on") == 0 || strcmp(arg, "1") == 0) {
+        } else if (kind == WIFI_STA_WSTA_ON) {
             if (!config_get_wifi_sta_ssid()[0]) {
                 return create_json_response(false, "No credentials, use AT+WSTA=<ssid>,<psk>", NULL, response, len);
             }
             want_connect = true;
-        } else {
-            /* <ssid>,<psk> — split on the FIRST comma so a psk may contain
-             * commas; an ssid may not (documented limitation). */
-            char *comma = strchr(args, ',');
-            if (!comma) {
-                return create_json_response(false, "Usage: AT+WSTA=<ssid>,<psk>", NULL, response, len);
-            }
-            *comma = '\0';
-            const char *ssid = args;
-            const char *psk = comma + 1;
-            size_t slen = strlen(ssid);
-            size_t plen = strlen(psk);
+        } else if (kind == WIFI_STA_WSTA_CREDS) {
+            /* Classify the failing field accurately (SSID vs PSK). */
+            const char *comma = memchr(ctx->args, ',', alen);
+            uint8_t psk_kind = WIFI_STA_PSK_NONE;
 
-            if (slen == 0 || slen > 32) {
-                return create_json_response(false, "Invalid SSID (1-32 chars)", NULL, response, len);
+            if (comma == NULL) {
+                return create_json_response(false,
+                    "Usage: AT+WSTA=<ssid>,<psk> | on | off",
+                    NULL, response, len);
             }
-            if (plen != 0 && (plen < 8 || plen > 64)) {
-                return create_json_response(false, "Invalid PSK (8-64 chars, or empty for open)", NULL, response, len);
+            size_t ssid_len = (size_t)(comma - ctx->args);
+            size_t psk_len = alen - ssid_len - 1U;
+            enum wifi_sta_cfg_err serr =
+                wifi_sta_cfg_validate_ssid(ctx->args, ssid_len);
+
+            if (serr != WIFI_STA_CFG_OK) {
+                const char *msg =
+                    (serr == WIFI_STA_CFG_ERR_TOO_LONG ||
+                     serr == WIFI_STA_CFG_ERR_SSID) ?
+                        "Invalid SSID (1-32 chars)" :
+                        "Invalid SSID characters";
+                return create_json_response(false, msg, NULL, response, len);
             }
-            if (config_set_wifi_sta_creds(ssid, psk) != 0) {
+            enum wifi_sta_cfg_err perr_field =
+                wifi_sta_cfg_validate_psk(comma + 1, psk_len, &psk_kind);
+
+            if (perr_field != WIFI_STA_CFG_OK) {
+                const char *msg =
+                    (perr_field == WIFI_STA_CFG_ERR_HEX) ?
+                        "64-hex PSK not supported, use 8-63 chars" :
+                    (perr_field == WIFI_STA_CFG_ERR_TOO_LONG ||
+                     perr_field == WIFI_STA_CFG_ERR_PSK) ?
+                        "Invalid PSK (8-63 chars, or empty for open)" :
+                        "Invalid PSK characters";
+                return create_json_response(false, msg, NULL, response, len);
+            }
+            if (psk_kind == WIFI_STA_PSK_HEX) {
+                return create_json_response(false,
+                    "64-hex PSK not supported, use 8-63 chars", NULL,
+                    response, len);
+            }
+            struct clip_wifi_sta_cfg cfg;
+            enum wifi_sta_cfg_err perr =
+                wifi_sta_cfg_parse_creds_n(ctx->args, alen, &cfg);
+
+            if (perr != WIFI_STA_CFG_OK) {
+                wifi_sta_cfg_clear(&cfg);
+                return create_json_response(false, "Invalid credentials", NULL,
+                                            response, len);
+            }
+            if (!at_server_is_owner(ctx->owner_gen)) {
+                wifi_sta_cfg_clear(&cfg);
+                return create_json_response(false, "Owner reset in progress", NULL, response, len);
+            }
+            if (config_set_wifi_sta_creds(cfg.ssid, cfg.psk) != 0) {
+                wifi_sta_cfg_clear(&cfg);
                 return create_json_response(false, "Failed to save credentials", NULL, response, len);
             }
-            have_creds = true;
+            wifi_sta_cfg_clear(&cfg);
+            new_creds = true;
             want_connect = true;
+        } else {
+            return create_json_response(false, "Usage: AT+WSTA=<ssid>,<psk> | on | off", NULL, response, len);
         }
 
         if (want_connect) {
-            /* Same power gate as AP mode: WiFi is a tens-of-mA load. */
-            if (!wifi_ap_is_running() && !battery_wifi_allowed()) {
+            /* Idempotent re-fetch: an already-operational STA session keeps
+             * its link. If a UDP peer is bound and no transfer/RTC stream is
+             * using it, rotate the token and revoke the old binding. */
+            if (!new_creds && wifi_is_operational() &&
+                wifi_get_mode() == WIFI_RADIO_MODE_STA) {
+                if (wifi_udp_peer_bound() && !transfer_is_busy() &&
+                    !rtc_stream_session_active()) {
+                    if (!wifi_sta_token_rotate()) {
+                        return create_json_response(false,
+                            "Token rotation failed",
+                            NULL, response, len);
+                    }
+                }
+                char token[WIFI_UDP_TOKEN_BUF];
+                bool have_token = wifi_sta_token_copy(token) &&
+                                  wifi_udp_is_ready();
+
+                if (have_token) {
+                    int rc = wsta_ok_response(response, len, token);
+
+                    wifi_udp_token_clear(token);
+                    return rc;
+                }
+                wifi_udp_token_clear(token);
+                /* Operational link but missing token/UDP readiness: fall
+                 * through to a clean re-start below. */
+            }
+
+            if (!wifi_is_operational() && !battery_wifi_allowed()) {
                 return create_json_response(false, "Battery too low, charge first", NULL, response, len);
             }
 
-            /* Already up in the other mode: tear down first so wifi_on()
-             * runs the STA path. Same mode already up: just reconnect. */
-            if (wifi_ap_is_running() && !wifi_is_sta_mode()) {
-                struct clip_event_result_info info;
-                int ret = clip_post_event_sync(CLIP_EVENT_WIFI_OFF, &info);
-                if (ret == 0) {
-                    wifi_wait_ops_done(K_SECONDS(10));
-                }
-            } else if (wifi_ap_is_running() && wifi_is_sta_mode()) {
-                struct clip_event_result_info info;
-                int ret = clip_post_event_sync(CLIP_EVENT_WIFI_OFF, &info);
-                if (ret == 0) {
-                    wifi_wait_ops_done(K_SECONDS(10));
+            /* Starting (or switching to) STA: stop any existing mode/request
+             * and verify the radio is actually off before switching. */
+            if (wifi_is_running() || wifi_on_pending()) {
+                int stop_rc = wifi_stop_verified(K_SECONDS(20), NULL);
+
+                if (stop_rc != 0) {
+                    return wsta_stop_error_response(stop_rc, response, len);
                 }
             }
 
+            udp_push_window_abort();
             wifi_set_mode_sta(true);
 
-            struct clip_event_result_info info;
+            struct clip_event_result_info info = {0};
             int ret = clip_post_event_sync(CLIP_EVENT_WIFI_ON, &info);
+
             if (ret != 0 || info.result != CLIP_EVENT_OK) {
                 if (info.result == CLIP_EVENT_INVALID) {
                     return create_json_response(false, "Cannot start WiFi in current state", NULL, response, len);
                 }
+                return create_json_response(false, "Failed to start STA", NULL, response, len);
+            }
+
+            /* STA bring-up budget: 58 s (< SDK 60 s join timeout), covering
+             * cold boot (2 s) + 2 x 20 s association + 15 s DHCP; on timeout
+             * the target request/reconnect is cancelled explicitly. */
+            int op_rc = 0;
+            int wret = (info.wifi_gen != 0U) ?
+                wifi_wait_request_done(info.wifi_gen, K_SECONDS(58), &op_rc) :
+                -EINVAL;
+
+            if (wret == -EAGAIN) {
+                (void)wifi_request_cancel_gen(info.wifi_gen);
+                (void)wifi_sta_abort_connecting();
+                /* Final cancellation sweep: worker may have published
+                 * CONNECTED / started UDP just after the timeout. */
+                if (wifi_is_running() || wifi_on_pending() ||
+                    wifi_is_operational()) {
+                    (void)wifi_stop_verified(K_SECONDS(10), NULL);
+                }
+                wifi_sta_token_clear();
+                return create_json_response(false, "STA start timed out", NULL,
+                                            response, len);
+            }
+            if (wret == -ESTALE) {
+                wret = 0;
+                op_rc = WIFI_STA_ERR_CONNECT_FAILED;
+            }
+            if (wret != 0) {
+                op_rc = wret;
+            }
+
+            char token[WIFI_UDP_TOKEN_BUF];
+            bool ready = (op_rc == 0) && wifi_is_operational() &&
+                         wifi_get_mode() == WIFI_RADIO_MODE_STA &&
+                         wifi_udp_is_ready() &&
+                         wifi_sta_token_copy(token);
+
+            if (!ready) {
+                wifi_udp_token_clear(token);
+                /* Do not leave a half-open session behind. */
+                if (wifi_is_running() || wifi_on_pending()) {
+                    (void)wifi_stop_verified(K_SECONDS(10), NULL);
+                }
+                wifi_sta_token_clear();
                 char msg[96];
 
-                snprintf(msg, sizeof(msg), "Failed to start STA (%s)", wifi_get_last_error());
-                return create_json_response(false, msg, NULL, response, len);
-            }
-
-            /* STA bring-up budget: up to 3 associate attempts x 20 s +
-             * DHCP 20 s. The worker answers well inside this. */
-            ret = wifi_wait_ops_done(K_SECONDS(40));
-
-            /* Same rule as AT+WIFI=on: the verdict is the COMPLETED
-             * OPERATION. The up-flag is also written from the mgmt
-             * thread (lease event) and was seen still down a moment after
-             * the worker reported success — give it a short grace window
-             * before answering failure for an op that succeeded. */
-            for (int i = 0; i < 20 && ret == 0 && !wifi_ap_is_running(); i++) {
-                k_sleep(K_MSEC(100));
-            }
-
-            if (!wifi_ap_is_running()) {
-                char msg[160];
-                uint16_t c_on = 0, c_off = 0, c_conn = 0;
-
-                wifi_call_stats(&c_on, &c_off, &c_conn);
-                /* wifi_last_error names the stage (request refused, no
-                 * association result, association status, DHCP timeout);
-                 * rc / call counts follow a false failure once seen after
-                 * a successful association. */
-                if (ret == -EAGAIN) {
-                    snprintf(msg, sizeof(msg), "STA start timed out (%s rc=%d c=%u/%u/%u m=%u)",
-                             wifi_get_last_error(), ret, (unsigned)c_on,
-                             (unsigned)c_off, (unsigned)c_conn,
-                             (unsigned)wifi_ap_run_mark());
+                if (op_rc == WIFI_STA_ERR_AUTH) {
+                    snprintf(msg, sizeof(msg), "Auth failed (%s)", wifi_get_last_error());
+                } else if (op_rc == WIFI_STA_ERR_PSK_UNSUPPORTED) {
+                    snprintf(msg, sizeof(msg), "64-hex PSK not supported");
+                } else if (op_rc == WIFI_STA_ERR_DHCP_TIMEOUT) {
+                    snprintf(msg, sizeof(msg), "DHCP timeout (%s)", wifi_get_last_error());
+                } else if (op_rc == -ETIMEDOUT || op_rc == -EAGAIN) {
+                    snprintf(msg, sizeof(msg), "STA start timed out (%s)", wifi_get_last_error());
                 } else {
-                    snprintf(msg, sizeof(msg), "Failed to connect (%s rc=%d c=%u/%u/%u m=%u)",
-                             wifi_get_last_error(), ret, (unsigned)c_on,
-                             (unsigned)c_off, (unsigned)c_conn,
-                             (unsigned)wifi_ap_run_mark());
+                    snprintf(msg, sizeof(msg), "Failed to connect (%s)", wifi_get_last_error());
                 }
                 return create_json_response(false, msg, NULL, response, len);
             }
 
-            char data[256];
-            snprintf(data, sizeof(data),
-                     "{\"mode\":\"sta\",\"ssid\":\"%s\",\"ip\":\"%s\",\"port\":%d}",
-                     config_get_wifi_sta_ssid(), wifi_get_ip_address(), WIFI_AP_UDP_PORT);
-            return create_json_response(true, NULL, data, response, len);
-        }
+            int rc = wsta_ok_response(response, len, token);
 
-        (void)have_creds;
+            wifi_udp_token_clear(token);
+            return rc;
+        }
         return create_json_response(false, "Usage: AT+WSTA=<ssid>,<psk> | on | off", NULL, response, len);
     }
 
-    /* Query */
-    char data[288];
-    if (wifi_ap_is_running() && wifi_is_sta_mode()) {
-        snprintf(data, sizeof(data),
-                 "{\"running\":true,\"mode\":\"sta\",\"ssid\":\"%s\",\"ip\":\"%s\",\"port\":%d,"
-                 "\"supp\":\"%s\",\"last_error\":\"%s\"}",
-                 config_get_wifi_sta_ssid(), wifi_get_ip_address(), WIFI_AP_UDP_PORT,
-                 wifi_supp_state_name(), wifi_get_last_error());
-    } else {
-        snprintf(data, sizeof(data),
-                 "{\"running\":false,\"mode\":\"%s\",\"ssid\":\"%s\",\"supp\":\"%s\","
-                 "\"last_error\":\"%s\"}",
-                 wifi_is_sta_mode() ? "sta" : "ap", config_get_wifi_sta_ssid(),
-                 wifi_supp_state_name(), wifi_get_last_error());
+    /* Query: never returns the PSK or session token. Running is the REAL
+     * operational STA state (a reconnect/connecting session reports false). */
+    if (!config_owner_reset_query_allowed()) {
+        return create_json_response(false, "Owner reset in progress", NULL, response, len);
     }
-    return create_json_response(true, NULL, data, response, len);
+    {
+        char data[320];
+        bool configured = config_get_wifi_sta_ssid()[0] != '\0';
+        bool bound = wifi_udp_peer_bound();
+        bool sta_up = wifi_is_operational() &&
+                      wifi_get_mode() == WIFI_RADIO_MODE_STA;
+
+        if (sta_up) {
+            snprintf(data, sizeof(data),
+                     "{\"running\":true,\"mode\":\"sta\",\"ssid\":\"%s\",\"ip\":\"%s\",\"port\":%d,"
+                     "\"supp\":\"%s\",\"last_error\":\"%s\",\"configured\":%s,\"auth_bound\":%s}",
+                     config_get_wifi_sta_ssid(), wifi_get_ip_address(), WIFI_AP_UDP_PORT,
+                     wifi_supp_state_name(), wifi_get_last_error(),
+                     configured ? "true" : "false", bound ? "true" : "false");
+        } else {
+            snprintf(data, sizeof(data),
+                     "{\"running\":false,\"mode\":\"%s\",\"ssid\":\"%s\",\"supp\":\"%s\","
+                     "\"last_error\":\"%s\",\"configured\":%s,\"auth_bound\":%s}",
+                     wifi_get_mode() == WIFI_RADIO_MODE_STA ? "sta" : "ap",
+                     config_get_wifi_sta_ssid(),
+                     wifi_supp_state_name(), wifi_get_last_error(),
+                     configured ? "true" : "false", bound ? "true" : "false");
+        }
+        return create_json_response(true, NULL, data, response, len);
+    }
 }
 
 /*
@@ -1227,6 +1956,16 @@ static int cmd_wscan_handler(struct at_cmd_ctx *ctx, char *response, size_t len)
         char why[24];
         int ret;
 
+        if (config_owner_reset_active() || clip_data_reset_pending()) {
+            return create_json_response(false, "Owner reset in progress",
+                                        NULL, response, len);
+        }
+        if (ota_wifi_start_blocked(clip_event_ota_in_progress(),
+                                   clip_event_ota_pending(),
+                                   clip_event_ota_wifi_fence())) {
+            return create_json_response(false, "WiFi busy (OTA)",
+                                        NULL, response, len);
+        }
         if (state == CLIP_STATE_RECORDING || state == CLIP_STATE_PAUSED) {
             return create_json_response(false, "Recording active, stop first",
                                         NULL, response, len);
@@ -1237,7 +1976,11 @@ static int cmd_wscan_handler(struct at_cmd_ctx *ctx, char *response, size_t len)
         }
         ret = wifi_scan_networks(why, sizeof(why));
         if (ret == -EBUSY) {
-            return create_json_response(false, "WiFi is running, turn it off first",
+            return create_json_response(false, "WiFi is busy, stop it first",
+                                        NULL, response, len);
+        }
+        if (ret == -ECANCELED) {
+            return create_json_response(false, "Scan cancelled",
                                         NULL, response, len);
         }
         if (ret != 0) {
@@ -1305,11 +2048,122 @@ static int cmd_wscan_handler(struct at_cmd_ctx *ctx, char *response, size_t len)
  *                        there is something to upload
  *   AT+UDP=off           clear the server (and auto)
  *   AT+UDP?              query */
+/* Pause all UDP-driven flows (auto window, UDP RTC stream, active transfer,
+ * receive server/peer/epoch/client target) before publishing a new sync
+ * server configuration. Receive is paused first; old streams are canceled
+ * and must fully converge (transfer idle, UDP RTC inactive) before the old
+ * server/socket is stopped; on timeout the server stays stopped and the
+ * caller gets an error (fail closed). */
+static bool udp_rtc_udp_active(void)
+{
+    return rtc_stream_session_active() &&
+           rtc_stream_transport_type() == TRANSPORT_TYPE_UDP;
+}
+
+static int udp_wait_streams_converge(uint32_t timeout_ms)
+{
+    for (uint32_t waited = 0; waited <= timeout_ms; waited += 10U) {
+        if (!transfer_udp_active() && !udp_rtc_udp_active()) {
+            return 0;
+        }
+        k_sleep(K_MSEC(10));
+    }
+    return -EBUSY;
+}
+
+static int udp_pause_for_reconfigure(void)
+{
+    /* Hold the single reconfigure window first: no worker start may resume
+     * or reopen the UDP server with the old/new snapshot mid-update. */
+    wifi_udp_reconfig_begin();
+    bool had_auto = udp_push_cancel_auto();
+
+    /* An unattended window that was already requested/active is converged
+     * (its STA session stopped and verified off) before the new config is
+     * published, so it never keeps running against an old target/token. */
+    if (had_auto && (wifi_is_running() || wifi_on_pending())) {
+        int wrc = wifi_stop_verified(K_SECONDS(20), NULL);
+
+        if (wrc != 0) {
+            return wrc;
+        }
+    }
+    /* Pause receive/revoke the bound peer and bump the epoch first. */
+    wifi_udp_invalidate_requests();
+    if (udp_rtc_udp_active()) {
+        rtc_stream_wifi_disconnected();
+    }
+    /* Only a UDP transfer is affected by the UDP sync-server reconfigure:
+     * a concurrent BLE file transfer is left alone. */
+    if (transfer_udp_active()) {
+        (void)transfer_cancel();
+    }
+    int wrc = udp_wait_streams_converge(3000U);
+
+    if (wrc != 0) {
+        (void)0;
+        (void)wifi_udp_stop();
+        return wrc;
+    }
+    int rc = wifi_udp_stop();
+
+    if (rc != 0) {
+        (void)0;
+    }
+    return rc;
+}
+
+static int udp_pause_error_response(int rc, char *response, size_t len)
+{
+    if (rc == -EBUSY || rc == -ETIMEDOUT) {
+        return create_json_response(false, "WiFi busy", NULL,
+                                    response, len);
+    }
+    return create_json_response(false, "Failed to stop WiFi", NULL,
+                                response, len);
+}
+
+/* Uniform convergence after a sync-config persistence/write failure: the
+ * config record is already disabled in RAM (fail closed); publish the
+ * cleared cache, revoke any active binding/epoch and resume only the
+ * interactive UDP server (never leaving it silently paused). */
+static void udp_config_apply_failed(void)
+{
+    udp_push_cancel_auto();
+    udp_push_clear_sync_token();
+    udp_push_refresh();
+    wifi_udp_invalidate_requests();
+    wifi_udp_reconfig_end();
+    (void)wifi_udp_resume_after_config();
+}
+
+static void udp_resume_existing_config(void)
+{
+    udp_push_refresh();
+    wifi_udp_reconfig_end();
+    (void)wifi_udp_resume_after_config();
+}
+
 static int cmd_udp_handler(struct at_cmd_ctx *ctx, char *response, size_t len)
 {
-    char data[160];
+    char data[200];
+    char token[WIFI_UDP_TOKEN_BUF];
+    bool issued = false;
 
+    wifi_udp_token_clear(token);
     if (ctx->type == AT_CMD_TYPE_SET || ctx->type == AT_CMD_TYPE_EXEC) {
+        if (config_owner_reset_active()) {
+            return create_json_response(false, "Owner reset in progress", NULL,
+                                        response, len);
+        }
+        if (clip_data_reset_pending()) {
+            return create_json_response(false, "Data reset in progress, wait for the reboot",
+                                        NULL, response, len);
+        }
+        if (!at_server_is_owner(ctx->owner_gen)) {
+            return create_json_response(false, "Owner reset in progress", NULL,
+                                        response, len);
+        }
         if (!ctx->args || strlen(ctx->args) == 0) {
             return create_json_response(false, "Usage: AT+UDP=<ip>,<port> | auto,<0|1> | off",
                                         NULL, response, len);
@@ -1327,22 +2181,69 @@ static int cmd_udp_handler(struct at_cmd_ctx *ctx, char *response, size_t len)
         int rc = 0;
 
         if (strncmp(args, "auto,", 5) == 0) {
+            bool auto_on;
+
             if (strcmp(args + 5, "1") == 0) {
-                if (!config_get_udp_host()[0]) {
+                struct clip_udp_config_snapshot snap;
+
+                config_get_udp_snapshot(&snap);
+                if (!snap.host[0]) {
                     return create_json_response(false, "No server, use AT+UDP=<ip>,<port> first",
                                                NULL, response, len);
                 }
-                rc = config_set_wifi_auto(true);
+                auto_on = true;
             } else if (strcmp(args + 5, "0") == 0) {
-                rc = config_set_wifi_auto(false);
+                bool had_window = udp_push_cancel_auto();
+
+                auto_on = false;
+                if (had_window &&
+                    (wifi_is_running() || wifi_on_pending())) {
+                    int wrc = wifi_stop_verified(K_SECONDS(20), NULL);
+
+                    if (wrc != 0) {
+                        return udp_pause_error_response(wrc, response, len);
+                    }
+                }
             } else {
                 return create_json_response(false, "Usage: AT+UDP=auto,<0|1>", NULL, response, len);
             }
+            rc = config_set_wifi_auto(auto_on);
+            if (rc != 0) {
+                udp_config_apply_failed();
+                return create_json_response(false, "Failed to save setting", NULL, response, len);
+            }
+            udp_push_refresh();
+            if (auto_on) {
+                udp_push_auto_kick();
+            }
         } else if (strcmp(args, "off") == 0) {
-            (void)config_set_wifi_auto(false);
-            rc = config_set_udp_target("", config_get_udp_port());
+            int stop_rc = udp_pause_for_reconfigure();
+
+            if (stop_rc != 0) {
+                wifi_udp_reconfig_end();
+                return udp_pause_error_response(stop_rc, response, len);
+            }
+            /* Persist the blank tombstone synchronously; on failure the
+             * config stays disabled in RAM, cache/binding are revoked and
+             * the error is reported - never claim the record was erased. */
+            rc = config_clear_udp_record();
+            udp_push_clear_sync_token();
+            if (rc != 0) {
+                udp_config_apply_failed();
+                return create_json_response(false, "Failed to save setting", NULL, response, len);
+            }
+            udp_push_refresh();
+            wifi_udp_reconfig_end();
+            int resume_rc = wifi_udp_resume_after_config();
+
+            if (resume_rc != 0) {
+                udp_config_apply_failed();
+                return create_json_response(false, "UDP restart failed", NULL,
+                                            response, len);
+            }
         } else {
-            /* <ip>,<port> */
+            /* <ip>,<port>: issue a fresh persistent sync token (returned once)
+             * and commit target + port + auto + token as one atomic record. */
             char *comma = strchr(args, ',');
             struct in_addr addr;
             long port = 8089;
@@ -1357,27 +2258,81 @@ static int cmd_udp_handler(struct at_cmd_ctx *ctx, char *response, size_t len)
                                            NULL, response, len);
             }
             if (comma[1] != '\0') {
-                port = strtol(comma + 1, NULL, 10);
+                char *end = NULL;
+
+                errno = 0;
+                port = strtol(comma + 1, &end, 10);
+                if (end == comma + 1 || *end != '\0' || errno != 0) {
+                    return create_json_response(false, "Invalid port (1-65535)", NULL,
+                                                response, len);
+                }
             }
             if (port < 1 || port > 65535) {
                 return create_json_response(false, "Invalid port (1-65535)", NULL, response, len);
             }
-            rc = config_set_udp_target(args, (uint16_t)port);
+            /* Pause receive/auto/flows and revoke the old bound peer and
+             * epoch BEFORE the new config is published (same-IP token
+             * rotation also forces a fresh AT+AUTH). */
+            int stop_rc = udp_pause_for_reconfigure();
+
+            if (stop_rc != 0) {
+                wifi_udp_reconfig_end();
+                return udp_pause_error_response(stop_rc, response, len);
+            }
+            /* Generate only: the token is published by udp_push_refresh()
+             * after the record is committed, never mixed with old address. */
+            if (!udp_push_make_sync_token(token)) {
+                udp_push_clear_sync_token();
+                udp_resume_existing_config();
+                return create_json_response(false, "Token generation failed", NULL,
+                                            response, len);
+            }
+            bool auto_keep = config_get_wifi_auto();
+
+            rc = config_set_udp_record(args, (uint16_t)port, auto_keep, token);
+            if (rc != 0) {
+                wifi_udp_token_clear(token);
+                udp_config_apply_failed();
+                return create_json_response(false, "Failed to save setting", NULL, response, len);
+            }
+            issued = true;
+            udp_push_refresh();
+            wifi_udp_reconfig_end();
+            int resume_rc = wifi_udp_resume_after_config();
+
+            if (resume_rc != 0) {
+                wifi_udp_token_clear(token);
+                udp_config_apply_failed();
+                return create_json_response(false, "Failed to restart UDP server", NULL,
+                                            response, len);
+            }
+            udp_push_auto_kick();
         }
-        if (rc != 0) {
-            return create_json_response(false, "Failed to save setting", NULL, response, len);
-        }
-        /* Target changed: re-parse it, and if unattended sync is on and
-         * the card holds recordings, open a window right away. */
         udp_push_refresh();
-        udp_push_auto_kick();
+    } else {
+        if (!config_owner_reset_query_allowed()) {
+            return create_json_response(false, "Owner reset in progress", NULL,
+                                        response, len);
+        }
     }
 
-    snprintf(data, sizeof(data),
-             "{\"host\":\"%s\",\"port\":%u,\"auto\":%s,\"window_s\":%d}",
-             config_get_udp_host(), (unsigned)config_get_udp_port(),
-             config_get_wifi_auto() ? "true" : "false",
-             CONFIG_CLIP_STA_WINDOW_S);
+    struct clip_udp_config_snapshot snap;
+
+    config_get_udp_snapshot(&snap);
+    if (issued) {
+        snprintf(data, sizeof(data),
+                 "{\"host\":\"%s\",\"port\":%u,\"auto\":%s,\"window_s\":%d,\"token\":\"%s\"}",
+                 snap.host, (unsigned)snap.port,
+                 snap.auto_join ? "true" : "false",
+                 CONFIG_CLIP_STA_WINDOW_S, token);
+    } else {
+        snprintf(data, sizeof(data),
+                 "{\"host\":\"%s\",\"port\":%u,\"auto\":%s,\"window_s\":%d,\"has_token\":%s}",
+                 snap.host, (unsigned)snap.port,
+                 snap.auto_join ? "true" : "false",
+                 CONFIG_CLIP_STA_WINDOW_S, snap.token[0] ? "true" : "false");
+    }
+    wifi_udp_token_clear(token);
     return create_json_response(true, NULL, data, response, len);
 }
 
@@ -1437,6 +2392,9 @@ static int cmd_autodel_handler(struct at_cmd_ctx *ctx, char *response, size_t le
         }
 
         if (strcmp(arg, "off") == 0 || strcmp(arg, "-1") == 0) {
+            if (!at_ctx_owner_ok(ctx)) {
+                return at_owner_lost(response, len);
+            }
             if (config_set_auto_delete_days(-1) != 0) {
                 return create_json_response(false, "Failed to save setting", NULL, response, len);
             }
@@ -1449,6 +2407,9 @@ static int cmd_autodel_handler(struct at_cmd_ctx *ctx, char *response, size_t le
         if (days < 0 || days > 30) {
             return create_json_response(false, "Auto-delete must be 0-30 days or off",
                                         NULL, response, len);
+        }
+        if (!at_ctx_owner_ok(ctx)) {
+            return at_owner_lost(response, len);
         }
         if (config_set_auto_delete_days((int8_t)days) != 0) {
             return create_json_response(false, "Failed to save setting", NULL, response, len);
@@ -1473,7 +2434,7 @@ static int cmd_autodel_handler(struct at_cmd_ctx *ctx, char *response, size_t le
 static int cmd_pair_handler(struct at_cmd_ctx *ctx, char *response, size_t len)
 {
     if (ctx->type == AT_CMD_TYPE_SET) {
-        /* AT+PAIR=reset - Clear bonds and reboot */
+        /* AT+PAIR=reset - Clear bonds, credentials, settings and SD card */
         if (!ctx->args || strcmp(ctx->args, "reset") != 0) {
             return create_json_response(false, "Use AT+PAIR=reset", NULL, response, len);
         }
@@ -1481,29 +2442,73 @@ static int cmd_pair_handler(struct at_cmd_ctx *ctx, char *response, size_t len)
         if (reject_if_usb_msc(response, len)) {
             return 0;
         }
+        if (config_owner_reset_active() && !config_reset_txn_is_quarantined()) {
+            struct clip_reset_txn txn;
 
-        /* Destructive guard: the reset wipes the SD card in the background
-         * — refuse while a recording or transfer holds the card. A start
-         * still initialising holds it too. */
+            if (config_reset_txn_get(&txn) &&
+                txn.op == CLIP_RESET_PAIR) {
+                if (!reset_pending_repeat_reply(&txn, response, len)) {
+                    return 0;
+                }
+                return create_json_response(true, "Pair reset pending",
+                                            "{\"rebooting\":true,\"sd_erase\":\"pending\"}",
+                                            response, len);
+            }
+            if (config_reset_txn_get(&txn) &&
+                txn.op == CLIP_RESET_FACTORY) {
+                if (!reset_pending_repeat_reply(&txn, response, len)) {
+                    return 0;
+                }
+                return create_json_response(true, "Factory reset pending",
+                                            "{\"rebooting\":true,\"pending\":true}",
+                                            response, len);
+            }
+            return create_json_response(false, "Owner reset in progress", NULL,
+                                        response, len);
+        }
+        if (clip_data_reset_pending() && !config_reset_txn_is_quarantined()) {
+            return create_json_response(false, "Data reset in progress, wait for the reboot",
+                                        NULL, response, len);
+        }
+
+        /* Destructive guard: the reset wipes the SD card — refuse while a
+         * recording or transfer holds the card. */
         if (audio_is_recording() || audio_start_pending() || transfer_is_active()) {
             return create_json_response(false, "Recording or transfer active, stop first",
                                         NULL, response, len);
         }
+
+        /* Crash-recoverable transaction: persist op/gen/phase FIRST, stop
+         * the radio with forced-OFF semantics, then reply and arm the
+         * deferred worker (bonds/erase/reboot). */
+        uint32_t gen = 0U;
+        if (config_reset_txn_begin(CLIP_RESET_PAIR, &gen) != 0) {
+            return create_json_response(false, "Failed to arm reset", NULL,
+                                        response, len);
+        }
+        reset_sd_auth_arm(gen);
+        reset_work_target_set(gen, CLIP_RESET_PAIR);
         atomic_set(&data_reset_pending, 1);
+        int stop_rc = wifi_stop_verified_ex(K_SECONDS(20), NULL, true);
+
+        if (stop_rc != 0) {
+            reset_arm_failure(gen, CLIP_RESET_PAIR);
+            return wsta_stop_error_response(stop_rc, response, len);
+        }
+        if (audio_is_recording() || audio_start_pending() || transfer_is_active()) {
+            reset_arm_failure(gen, CLIP_RESET_PAIR);
+            return create_json_response(false, "Recording or transfer active, stop first",
+                                        NULL, response, len);
+        }
 
         /* Acknowledge first. bt_unpair() drops the very link this reply
          * travels on, so the bonds are cleared by the worker below — after
-         * the 500 ms that gives the reply the same window a reboot has.
-         * Cleared here, the reply went out after the link was gone: no BLE
-         * client ever saw it and every app sat out its whole command
-         * timeout, which is what "unpair takes forever" was. The card erase
-         * is deferred for the same reason as before: FATFS may take seconds
-         * to remove a card full of old recordings. A failed bond clear or
-         * settings write is logged by the worker. */
-        int err = k_work_schedule(&pair_reset_work, K_MSEC(500));
+         * the 500 ms that gives the reply the same window a reboot has. */
+        int err = k_work_reschedule_for_queue(clip_maintenance_workq(),
+                                              &pair_reset_work, K_MSEC(500));
         if (err < 0) {
-            LOG_ERR("schedule pair reset: %d", err);
-            atomic_clear(&data_reset_pending);
+            (void)0;
+            reset_arm_failure(gen, CLIP_RESET_PAIR);
             return create_json_response(false, "Failed to schedule SD erase", NULL,
                                         response, len);
         }
@@ -1512,22 +2517,16 @@ static int cmd_pair_handler(struct at_cmd_ctx *ctx, char *response, size_t len)
                                     "{\"rebooting\":true,\"sd_erase\":\"pending\"}",
                                     response, len);
     } else {
-        /* AT+PAIR? - Query pairing status. `value` and `addr` at the top
-         * level: that is what every client reads (the app, the Flutter /
-         * Android / iOS SDKs and the Python library). The payload used to be
-         * passed where a message belongs, which produced
-         * {"ok":true,"msg":""paired","addr":"..""} — not JSON, so the reply
-         * failed to parse on every client. */
+        /* AT+PAIR? - Query pairing status */
         char addr[18] = {0};
         bool bonded = (ble_get_bond_addr(addr, sizeof(addr)) == 0);
 
         if (bonded) {
             char data[64];
-            snprintf(data, sizeof(data), "{\"value\":\"paired\",\"addr\":\"%s\"}", addr);
-            return create_json_response(true, NULL, data, response, len);
+            snprintf(data, sizeof(data), "\"paired\",\"addr\":\"%s\"", addr);
+            return create_json_response(true, data, NULL, response, len);
         } else {
-            return create_json_response(true, NULL, "{\"value\":\"unpaired\"}",
-                                        response, len);
+            return create_json_response(true, "\"unpaired\"", NULL, response, len);
         }
     }
 }
@@ -1565,10 +2564,6 @@ static int cmd_format_handler(struct at_cmd_ctx *ctx, char *response, size_t len
         return 0;
     }
 
-    if (storage_ensure_mounted() != 0) {
-        return create_json_response(false, "SD card not mounted", NULL, response, len);
-    }
-
     /* Refuse while anything still owns the card: formatting unmounts it and
      * f_mkfs on a volume the transfer thread is still reading corrupts FAT
      * or leaves the card unmounted. FACTORY and PAIR already guard this. A
@@ -1582,8 +2577,15 @@ static int cmd_format_handler(struct at_cmd_ctx *ctx, char *response, size_t len
      * Release it before formatting (same as AT+FACTORY). */
     clip_log_fs_disable();
 
+    /* storage_format_card() powers/initialises the card itself: an
+     * unformatted blank card (which must NOT auto-format on mount) is
+     * formatted here by this explicit user command only. */
     int err = storage_format_card();
     if (err) {
+        if (err == -ENODEV) {
+            return create_json_response(false, "SD card not mounted", NULL,
+                                        response, len);
+        }
         return create_json_response(false, "Format failed", NULL, response, len);
     }
 
@@ -1591,6 +2593,24 @@ static int cmd_format_handler(struct at_cmd_ctx *ctx, char *response, size_t len
 }
 
 /* START Command Handler - Start recording */
+/* Commit the UDP source for a handler that is about to start a file/RTC
+ * stream: the transfer thread uses the transport client address right after
+ * the handler returns. Called only after all validations passed. */
+static bool udp_commit_for_stream(struct at_cmd_ctx *ctx, char *response,
+                                  size_t len)
+{
+    if (ctx->transport_type != TRANSPORT_TYPE_UDP) {
+        return true;
+    }
+    if (!wifi_udp_accept_request(ctx->udp_epoch, ctx->udp_ip,
+                                 ctx->udp_port)) {
+        (void)create_json_response(false, "UDP session expired", NULL,
+                                   response, len);
+        return false;
+    }
+    return true;
+}
+
 static int cmd_start_handler(struct at_cmd_ctx *ctx, char *response, size_t len)
 {
     struct clip_context *c = clip_get_context();
@@ -1647,7 +2667,9 @@ static int cmd_start_handler(struct at_cmd_ctx *ctx, char *response, size_t len)
         /* RTC streams over BLE or Wi-Fi UDP (non-enhanced beside Wi-Fi).
          * Validate transport readiness before the confirmation buzz. */
         if (ctx->transport_type == TRANSPORT_TYPE_UDP) {
-            if (!wifi_ap_is_running() || !transport_udp_is_active()) {
+            /* AP mode has no prior AT+AUTH: readiness + udp_commit_for_stream
+             * below commits the source before the stream starts. */
+            if (!wifi_is_operational() || !wifi_udp_is_ready()) {
                 return create_json_response(false,
                     "RTC over UDP requires WiFi active",
                     NULL, response, len);
@@ -1669,6 +2691,25 @@ static int cmd_start_handler(struct at_cmd_ctx *ctx, char *response, size_t len)
             return create_json_response(false, "Transfer active, stop it first",
                                         NULL, response, len);
         }
+        /* A duplicate or foreign START=rtc while a recording/RTC session is
+         * active must be refused BEFORE committing the UDP source: the
+         * failure rollback would otherwise match the in-flight stream's
+         * endpoint and clear it (killing the live RTC stream). */
+        if (at_cmd_rtc_start_conflict(audio_is_recording(),
+                                      audio_start_pending(),
+                                      rtc_stream_session_active())) {
+            return create_json_response(false,
+                "Already recording or invalid state",
+                NULL, response, len);
+        }
+        if (!udp_commit_for_stream(ctx, response, len)) {
+            return 0;
+        }
+        if (ctx->transport_type == TRANSPORT_TYPE_UDP) {
+            /* Bind the first UDP source to this RTC session: the first
+             * AT+DOWNLOAD must come from the same host/socket. */
+            rtc_stream_set_udp_source(ctx->udp_ip, ctx->udp_port);
+        }
     }
 
     /* Buzz BEFORE starting capture: the motor noise couples into the
@@ -1684,6 +2725,13 @@ static int cmd_start_handler(struct at_cmd_ctx *ctx, char *response, size_t len)
          * of button recordings until a reboot (seen on the bench: a refused
          * AT+START=enhanced turned AT+MODE? to "enhanced"). */
         c->config.mode = previous_mode;
+        if (rtc_request && ctx->transport_type == TRANSPORT_TYPE_UDP) {
+            /* Roll back the stream source commit made for this request (only
+             * if it is still the same epoch/source) and its source binding. */
+            wifi_udp_release_stream_commit_from(ctx->udp_epoch, ctx->udp_ip,
+                                                ctx->udp_port);
+            rtc_stream_clear_udp_source();
+        }
         if (info.result == CLIP_EVENT_INVALID) {
             if (clip_event_get_state() == CLIP_STATE_WIFI_SYNC) {
                 return create_json_response(false, "WiFi active, cannot record",
@@ -2288,6 +3336,25 @@ static int cmd_marks_handler(struct at_cmd_ctx *ctx, char *response, size_t len)
 }
 
 /* DOWNLOAD Command Handler - Start file transfer */
+struct udp_download_commit {
+    struct at_cmd_ctx *ctx;
+};
+
+static int udp_download_commit_cb(void *arg)
+{
+    struct udp_download_commit *c = (struct udp_download_commit *)arg;
+
+    if (c == NULL || c->ctx == NULL ||
+        c->ctx->transport_type != TRANSPORT_TYPE_UDP) {
+        return 0;
+    }
+    if (!wifi_udp_accept_request(c->ctx->udp_epoch, c->ctx->udp_ip,
+                                 c->ctx->udp_port)) {
+        return -ESTALE;
+    }
+    return 0;
+}
+
 static int cmd_download_handler(struct at_cmd_ctx *ctx, char *response, size_t len)
 {
     /*
@@ -2363,7 +3430,7 @@ static int cmd_download_handler(struct at_cmd_ctx *ctx, char *response, size_t l
                                        NULL, response, len);
         }
         if (rtc_tp == TRANSPORT_TYPE_UDP &&
-            (!wifi_ap_is_running() || !transport_udp_is_active())) {
+            (!wifi_is_operational() || !transport_udp_is_active())) {
             return create_json_response(false, "WiFi UDP not active",
                                        NULL, response, len);
         }
@@ -2372,9 +3439,26 @@ static int cmd_download_handler(struct at_cmd_ctx *ctx, char *response, size_t l
             return create_json_response(false, "Transfer active, stop it first",
                                         NULL, response, len);
         }
+        if (rtc_tp == TRANSPORT_TYPE_UDP &&
+            !rtc_stream_udp_source_ok(ctx->udp_ip, ctx->udp_port)) {
+            /* An RTC session is bound to the source that sent START=RTC:
+             * another station on the AP may not attach to it. */
+            return create_json_response(false,
+                                        "RTC stream belongs to another source",
+                                        NULL, response, len);
+        }
+        if (rtc_tp == TRANSPORT_TYPE_UDP &&
+            !udp_commit_for_stream(ctx, response, len)) {
+            return 0;
+        }
 
         int rtc_err = rtc_stream_start();
         if (rtc_err) {
+            if (rtc_tp == TRANSPORT_TYPE_UDP) {
+                wifi_udp_release_stream_commit_from(ctx->udp_epoch,
+                                                    ctx->udp_ip,
+                                                    ctx->udp_port);
+            }
             return create_json_response(false, "Failed to start RTC stream",
                                        NULL, response, len);
         }
@@ -2405,20 +3489,27 @@ static int cmd_download_handler(struct at_cmd_ctx *ctx, char *response, size_t l
         return create_json_response(false, "Transport not available", NULL, response, len);
     }
 
+    /* Commit the UDP source only once the transfer start itself succeeds:
+     * transfer_start_ex runs this callback after all validation/state
+     * checks, before the transfer thread is triggered. A rejected DOWNLOAD
+     * (ENOENT/EBUSY) therefore never retargets anything. */
+    struct udp_download_commit commit_arg = { .ctx = ctx };
+
     /* Start transfer using the transport that received the command */
     int err;
     if (filename) {
-        /* Resume from specific file — transfer all remaining files */
-        err = transfer_resume_from(session_id, filename, tp);
+        err = transfer_resume_from_ex(session_id, filename, tp,
+                                      udp_download_commit_cb, &commit_arg);
     } else {
-        /* Transfer entire session */
-        err = transfer_start(session_id, NULL, tp);
+        err = transfer_start_ex(session_id, NULL, tp,
+                                udp_download_commit_cb, &commit_arg);
     }
     if (err) {
         const char *msg = "Failed to start transfer";
         if (err == -ENOENT) msg = "Session or file not found";
         if (err == -EBUSY) msg = "Transfer already in progress";
         if (err == -ENOTCONN) msg = "No transport available";
+        if (err == -ESTALE) msg = "UDP session expired";
         return create_json_response(false, msg, NULL, response, len);
     }
 
@@ -2546,6 +3637,9 @@ static int cmd_name_handler(struct at_cmd_ctx *ctx, char *response, size_t len)
         }
 
         if (strncasecmp(ctx->args, "CLEAR", 5) == 0) {
+            if (!at_ctx_owner_ok(ctx)) {
+                return at_owner_lost(response, len);
+            }
             config_set_device_name("");
             return create_json_response(true, "Name cleared", NULL, response, len);
         }
@@ -2582,6 +3676,9 @@ static int cmd_name_handler(struct at_cmd_ctx *ctx, char *response, size_t len)
             return create_json_response(false, "Name cannot be empty", NULL, response, len);
         }
 
+        if (!at_ctx_owner_ok(ctx)) {
+            return at_owner_lost(response, len);
+        }
         int err = config_set_device_name(name_buf);
         if (err) {
             return create_json_response(false, "Save failed", NULL, response, len);
@@ -2694,6 +3791,9 @@ static int cmd_sn_handler(struct at_cmd_ctx *ctx, char *response, size_t len)
             }
         }
 
+        if (!at_ctx_owner_ok(ctx)) {
+            return at_owner_lost(response, len);
+        }
         int err = config_set_sn_force(args);
         if (err == -EINVAL) {
             return create_json_response(false, "Invalid SN", NULL, response, len);
@@ -2848,15 +3948,17 @@ static int cmd_wifi_handler(struct at_cmd_ctx *ctx, char *response, size_t len)
      * AT+WIFI=on  - Start WiFi AP
      * AT+WIFI=off - Stop WiFi AP
      * AT+WIFI?    - Query WiFi AP status
-     *
-     * Response (on success) - the password is generated per device at
-     * first boot, there is no universal default:
-     * {"ok":true,"data":{"ssid":"ClipAP_xxxx","password":"<8 chars>","ip":"192.168.4.1","port":8089,"mode":"ap"}}
      */
-
     if (ctx->type == AT_CMD_TYPE_SET || ctx->type == AT_CMD_TYPE_EXEC) {
         if (!ctx->args || strlen(ctx->args) == 0) {
             return create_json_response(false, "Missing argument (on/off)", NULL, response, len);
+        }
+        if (config_owner_reset_active()) {
+            return create_json_response(false, "Owner reset in progress", NULL, response, len);
+        }
+        if (clip_data_reset_pending()) {
+            return create_json_response(false, "Data reset in progress, wait for the reboot",
+                                        NULL, response, len);
         }
 
         char arg[16];
@@ -2869,31 +3971,35 @@ static int cmd_wifi_handler(struct at_cmd_ctx *ctx, char *response, size_t len)
         }
 
         if (strcmp(arg, "on") == 0 || strcmp(arg, "1") == 0) {
-            /* AT+WIFI always means AP mode: a previous AT+WSTA may have
-             * left the mode on STA. Reset it so the legacy command keeps
-             * its exact pre-STA behaviour. A STA session that is still
-             * connected counts as "running" too — tear it down first,
-             * otherwise the bring-up below would short-circuit and answer
-             * with AP credentials while no AP exists. */
-            if (wifi_ap_is_running() && wifi_is_sta_mode()) {
-                struct clip_event_result_info info;
+            /* Already serving the AP: answer with its credentials (no
+             * bring-up bounce). */
+            if (wifi_is_operational() &&
+                wifi_get_mode() == WIFI_RADIO_MODE_AP) {
+                char data[256];
 
-                if (clip_post_event_sync(CLIP_EVENT_WIFI_OFF, &info) == 0) {
-                    wifi_wait_ops_done(K_SECONDS(10));
+                snprintf(data, sizeof(data),
+                         "{\"ssid\":\"%s\",\"password\":\"%s\",\"ip\":\"%s\",\"port\":%d,\"mode\":\"ap\"}",
+                         wifi_get_ssid(), wifi_get_password(),
+                         wifi_get_ip_address(), WIFI_AP_UDP_PORT);
+                return create_json_response(true, NULL, data, response, len);
+            }
+            /* A previous STA session/request or half-started AP must be
+             * stopped and verified off before the mode switch. */
+            if (wifi_is_running() || wifi_on_pending()) {
+                int stop_rc = wifi_stop_verified(K_SECONDS(20), NULL);
+
+                if (stop_rc != 0) {
+                    return wsta_stop_error_response(stop_rc, response, len);
                 }
             }
+            udp_push_window_abort();
             wifi_set_mode_sta(false);
-
-            /* WiFi AP is a tens-of-mA load; don't let a host start it on a
-             * low cell (brown-out risk). Charging/VBUS bypasses the check
-             * inside battery_wifi_allowed(). If the AP is already up, keep
-             * answering with its credentials instead of failing. */
-            if (!wifi_ap_is_running() && !battery_wifi_allowed()) {
+            if (!wifi_is_operational() && !battery_wifi_allowed()) {
                 return create_json_response(false, "Battery too low, charge first",
                                            NULL, response, len);
             }
 
-            struct clip_event_result_info info;
+            struct clip_event_result_info info = {0};
             int ret = clip_post_event_sync(CLIP_EVENT_WIFI_ON, &info);
 
             if (ret != 0 || info.result != CLIP_EVENT_OK) {
@@ -2904,42 +4010,33 @@ static int cmd_wifi_handler(struct at_cmd_ctx *ctx, char *response, size_t len)
                 return create_json_response(false, "Failed to start WiFi AP",
                                            NULL, response, len);
             }
+            int op_rc = 0;
+            int wret = (info.wifi_gen != 0U) ?
+                wifi_wait_request_done(info.wifi_gen, K_SECONDS(40), &op_rc) :
+                -EINVAL;
 
-            /* Bring-up runs on the WiFi worker now (dispatcher stays
-             * responsive for buttons/UI). Block THIS thread until the
-             * worker drains so the response keeps its old meaning. The
-             * verdict comes from the AP's actual state — the worker's
-             * global rc can be overwritten by a follow-up op (e.g. the
-             * failure revert) before it is read. */
-            /* 40 s: wifi_enable_ap now waits up to 12 s per AP-enable
-             * attempt plus a late-success grace window — a slow first
-             * bring-up must not outrun this budget (the old 30 s cut
-             * off legit slow successes and answered failure). */
-            ret = wifi_wait_ops_done(K_SECONDS(40));
+            if (wret == -EAGAIN) {
+                (void)wifi_request_cancel_gen(info.wifi_gen);
+                if (wifi_is_running() || wifi_on_pending() ||
+                    wifi_is_operational()) {
+                    (void)wifi_stop_verified(K_SECONDS(10), NULL);
+                }
+                return create_json_response(false, "WiFi start timed out",
+                                           NULL, response, len);
+            }
+            if (wret != 0) {
+                op_rc = wret;
+            }
+            bool up = (op_rc == 0) && wifi_is_operational() &&
+                      wifi_get_mode() == WIFI_RADIO_MODE_AP &&
+                      wifi_udp_is_ready();
 
-            /* The verdict trusts the COMPLETED OPERATION, not a single
-             * instant of the ap_running flag. Field log: the worker
-             * finished wifi_on() successfully — it had verified the AP
-             * internally and sent the {"event":"wifi","status":"on"}
-             * notify — and this check still read ap_running==false in
-             * the same burst, answering "Failed to start WiFi AP" while
-             * the AP was demonstrably up. Whatever straggler event
-             * cleared the flag, the response must never contradict the
-             * notify the device itself just emitted. Fail only when the
-             * op failed AND the AP is really not running. */
-            if (ret != 0 && !wifi_ap_is_running()) {
-                if (ret == -EAGAIN) {
-                    return create_json_response(false, "WiFi start timed out",
-                                               NULL, response, len);
+            if (!up) {
+                if (wifi_is_running() || wifi_on_pending()) {
+                    (void)wifi_stop_verified(K_SECONDS(10), NULL);
                 }
                 return create_json_response(false, "Failed to start WiFi AP",
                                            NULL, response, len);
-            }
-            if (ret == 0 && !wifi_ap_is_running()) {
-                /* Successful op but the flag wobbled — surface it; the
-                 * underlying clearer (a straggler mgmt event?) is what
-                 * the next reproduction should name. */
-                LOG_WRN("wifi on ok but flag down (event race?)");
             }
 
             char data[256];
@@ -2949,54 +4046,51 @@ static int cmd_wifi_handler(struct at_cmd_ctx *ctx, char *response, size_t len)
             return create_json_response(true, NULL, data, response, len);
 
         } else if (strcmp(arg, "off") == 0 || strcmp(arg, "0") == 0) {
-            if (wifi_ap_is_running() && ctx->transport_type == TRANSPORT_TYPE_UDP) {
-                wifi_off_back_to_ap = false;
+            (void)udp_push_cancel_auto();
+            if (ctx->transport_type == TRANSPORT_TYPE_UDP &&
+                wifi_is_operational()) {
+                ctx->after_kind =
+                    (wifi_get_mode() == WIFI_RADIO_MODE_STA) ? 2 : 1;
+                ctx->after_wifi_gen = wifi_session_gen();
                 ctx->after_reply = wifi_off_after_reply;
                 return create_json_response(true, NULL, "{\"wifi\":\"off\"}", response, len);
             }
-            struct clip_event_result_info info;
-            int ret = clip_post_event_sync(CLIP_EVENT_WIFI_OFF, &info);
+            if (wifi_is_running() || wifi_on_pending()) {
+                int stop_rc = wifi_stop_verified(K_SECONDS(20), NULL);
 
-            if (ret != 0 || info.result != CLIP_EVENT_OK) {
-                if (info.result == CLIP_EVENT_BUSY) {
-                    /* A newer WIFI_ON bring-up is queued/in flight; this
-                     * OFF was dropped, not failed. Say so instead of the
-                     * generic "Failed to stop" (hosts otherwise retry OFF
-                     * and tear down the AP they just asked for). */
-                    return create_json_response(false, "WiFi busy",
-                                               NULL, response, len);
+                if (stop_rc != 0) {
+                    return wsta_stop_error_response(stop_rc, response, len);
                 }
+            }
+            if (wifi_is_running() || wifi_on_pending() || wifi_is_operational()) {
                 return create_json_response(false, "Failed to stop WiFi AP",
                                            NULL, response, len);
             }
-
-            /* Same as above: wait for the worker's teardown (AP disable
-             * round trip ~3 s + UDP stop), then verify the AP is actually
-             * down before claiming success. */
-            wifi_wait_ops_done(K_SECONDS(10));
-            if (wifi_ap_is_running()) {
-                return create_json_response(false, "Failed to stop WiFi AP",
-                                           NULL, response, len);
-            }
-
             return create_json_response(true, NULL, "{\"wifi\":\"off\"}", response, len);
 
         } else {
             return create_json_response(false, "Invalid argument (use on/off)", NULL, response, len);
         }
     } else {
-        /* Query status */
+        /* Query status: real operational state and committed mode. */
         char data[288];
 
-        /* last_error: outcome of the most recent bring-up (empty after a
-         * success) — the field has no console. */
-        if (wifi_ap_is_running() && wifi_is_sta_mode()) {
+        if (!config_owner_reset_query_allowed()) {
+            return create_json_response(false, "Owner reset in progress",
+                                        NULL, response, len);
+        }
+        bool sta_up = wifi_is_operational() &&
+                      wifi_get_mode() == WIFI_RADIO_MODE_STA;
+        bool ap_up = wifi_is_operational() &&
+                     wifi_get_mode() == WIFI_RADIO_MODE_AP;
+
+        if (sta_up) {
             snprintf(data, sizeof(data),
                      "{\"running\":true,\"mode\":\"sta\",\"ssid\":\"%s\",\"ip\":\"%s\",\"port\":%d,"
                      "\"supp\":\"%s\",\"last_error\":\"%s\"}",
                      config_get_wifi_sta_ssid(), wifi_get_ip_address(), WIFI_AP_UDP_PORT,
                      wifi_supp_state_name(), wifi_get_last_error());
-        } else if (wifi_ap_is_running()) {
+        } else if (ap_up) {
             snprintf(data, sizeof(data),
                      "{\"running\":true,\"ssid\":\"%s\",\"password\":\"%s\",\"ip\":\"%s\",\"port\":%d,\"connected\":%s,\"mode\":\"ap\",\"last_error\":\"%s\"}",
                      wifi_get_ssid(), wifi_get_password(), wifi_get_ip_address(), WIFI_AP_UDP_PORT,
@@ -3006,11 +4100,33 @@ static int cmd_wifi_handler(struct at_cmd_ctx *ctx, char *response, size_t len)
             snprintf(data, sizeof(data),
                      "{\"running\":false,\"mode\":\"%s\",\"supp\":\"%s\","
                      "\"last_error\":\"%s\"}",
-                     wifi_is_sta_mode() ? "sta" : "ap", wifi_supp_state_name(),
-                     wifi_get_last_error());
+                     wifi_get_mode() == WIFI_RADIO_MODE_STA ? "sta" : "ap",
+                     wifi_supp_state_name(), wifi_get_last_error());
         }
         return create_json_response(true, NULL, data, response, len);
     }
+}
+
+/* AT+AUTH=<16hex> - UDP-only session authentication acknowledgement.
+ * Token validation and (IP, port) binding happen in the wifi_udp receive
+ * layer (invalid tokens / conflicts are dropped there with no reply). */
+static int cmd_auth_handler(struct at_cmd_ctx *ctx, char *response, size_t len)
+{
+    if (ctx->transport_type != TRANSPORT_TYPE_UDP) {
+        return create_json_response(false, "Not allowed", NULL, response, len);
+    }
+    /* Authentication mode follows the committed operational interface mode. */
+    if (wifi_is_operational() &&
+        wifi_get_mode() == WIFI_RADIO_MODE_STA) {
+        return create_json_response(true, NULL, "{\"auth\":\"bound\"}",
+                                    response, len);
+    }
+    if (wifi_is_operational() &&
+        wifi_get_mode() == WIFI_RADIO_MODE_AP) {
+        return create_json_response(true, NULL, "{\"auth\":\"not_required\"}",
+                                    response, len);
+    }
+    return create_json_response(false, "Not allowed", NULL, response, len);
 }
 
 static int cmd_wificfg_handler(struct at_cmd_ctx *ctx, char *response, size_t len)
@@ -3053,6 +4169,9 @@ static int cmd_wificfg_handler(struct at_cmd_ctx *ctx, char *response, size_t le
             }
         }
 
+        if (!at_ctx_owner_ok(ctx)) {
+            return at_owner_lost(response, len);
+        }
         config_set_wifi_channel((uint8_t)channel);
         config_set_wifi_reg_domain(reg_domain);
 
@@ -3409,6 +4528,15 @@ int at_commands_register(void)
         .handler = cmd_udp_handler,
     };
     err = at_server_register_cmd(&udp_cmd);
+    if (err) return err;
+
+    /* AUTH - UDP session token acknowledgement (UDP transport only) */
+    static const struct at_command auth_cmd = {
+        .name = "AUTH",
+        .flags = AT_CMD_SET,
+        .handler = cmd_auth_handler,
+    };
+    err = at_server_register_cmd(&auth_cmd);
     if (err) return err;
 
     /* WIFICFG - WiFi AP channel/regulatory domain */

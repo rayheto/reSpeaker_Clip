@@ -35,7 +35,7 @@
 #include "display.h"
 #include "wifi.h"
 
-LOG_MODULE_REGISTER(audio, CONFIG_CLIP_LOG_LEVEL);
+LOG_MODULE_REGISTER(audio, LOG_LEVEL_ERR); /* ERR floor restored */
 
 /* Memory slab for DMIC buffers */
 K_MEM_SLAB_DEFINE_STATIC(audio_mem_slab, AUDIO_BLOCK_SIZE, 32, 4);
@@ -241,7 +241,7 @@ int audio_init(void)
     int ret;
 
     if (!device_is_ready(dmic_dev)) {
-        LOG_ERR("dmic not ready");
+        (void)0;
         return -ENODEV;
     }
 
@@ -263,7 +263,7 @@ int audio_init(void)
     /* Configure DMIC */
     ret = dmic_configure(dmic_dev, &audio_cfg);
     if (ret < 0) {
-        LOG_ERR("dmic_cfg: %d", ret);
+        (void)0;
         return ret;
     }
 
@@ -286,7 +286,6 @@ int audio_init(void)
                       NULL, NULL, NULL,
                       CONFIG_CLIP_AUDIO_THREAD_PRIORITY, 0, K_NO_WAIT);
     if (!audio_thread_id) {
-        LOG_ERR("Failed to create audio thread");
         return -ENOMEM;
     }
     k_thread_name_set(&audio_thread_data, "audio_rec");
@@ -474,7 +473,7 @@ static int audio_start_common(enum audio_mode mode, bool persists)
     if (ret != 0) {
         start_pending = false;
         k_mutex_unlock(&audio_state_mutex);
-        LOG_ERR("start queue full");
+        (void)0;
         return -ENOMSG;
     }
     k_mutex_unlock(&audio_state_mutex);
@@ -767,7 +766,7 @@ static int audio_start_recording_internal(enum audio_mode mode)
     /* Power on microphone with delay for stabilization */
     ret = mic_power_on();
     if (ret < 0) {
-        LOG_ERR("power on microphone: %d", ret);
+        (void)0;
         clip_cpu_boost_release();
         return ret;
     }
@@ -775,7 +774,6 @@ static int audio_start_recording_internal(enum audio_mode mode)
     /* Initialize Opus encoder (only if not initialized or params changed) */
     ret = init_opus_encoder();
     if (ret < 0) {
-        LOG_ERR("init Opus encoder: %d", ret);
         mic_power_off();
         clip_cpu_boost_release();
         return ret;
@@ -803,7 +801,6 @@ static int audio_start_recording_internal(enum audio_mode mode)
     /* Start DMIC */
     ret = dmic_trigger(dmic_dev, DMIC_TRIGGER_START);
     if (ret < 0) {
-        LOG_ERR("start DMIC: %d", ret);
         mic_power_off();
         clip_cpu_boost_release();
         release_codec_state();
@@ -832,7 +829,7 @@ static int audio_start_recording_internal(enum audio_mode mode)
              * wrote files:1 into session.json with ZERO files on disk —
              * a json-only phantom the scan trusts forever. Tear the
              * just-created session down and surface Rec Fail. */
-            LOG_ERR("first file create %d, abort", ret);
+            (void)0;
             storage_abort_session(current_session_id);
             current_session_id[0] = '\0';
             mic_power_off();
@@ -873,10 +870,7 @@ static int audio_stop_recording_internal(void)
     is_paused = false;
 
     /* Stop DMIC */
-    ret = dmic_trigger(dmic_dev, DMIC_TRIGGER_STOP);
-    if (ret < 0) {
-        LOG_ERR("stop DMIC: %d", ret);
-    }
+    (void)dmic_trigger(dmic_dev, DMIC_TRIGGER_STOP);
 
     /* Close storage file if open */
     if (current_storage_file.is_open) {
@@ -966,7 +960,7 @@ void audio_recording_thread(void *p1, void *p2, void *p3)
         start_in_init = false;
         if (ret < 0) {
             start_pending = false;
-            LOG_ERR("start recording: %d", ret);
+            LOG_ERR("start %d", ret);
             /* The dispatcher already committed RECORDING when it accepted
              * the START. Tell it the start failed so it goes back to IDLE;
              * staying in RECORDING with nothing recording refused every
@@ -1019,7 +1013,6 @@ void audio_recording_thread(void *p1, void *p2, void *p3)
                 current_file_index++;
                 ret = storage_create_file(&current_storage_file, current_session_id, current_file_index);
                 if (ret != 0) {
-                    LOG_ERR("resume file create %d", ret);
                     current_file_index--;
                     self_aborted = !stop_requested;
                     break;
@@ -1034,7 +1027,6 @@ void audio_recording_thread(void *p1, void *p2, void *p3)
                 mic_power_on();
                 ret = dmic_trigger(dmic_dev, DMIC_TRIGGER_START);
                 if (ret < 0) {
-                    LOG_ERR("restart DMIC: %d", ret);
                     self_aborted = !stop_requested;
                     break;
                 }
@@ -1078,7 +1070,7 @@ void audio_recording_thread(void *p1, void *p2, void *p3)
                         k_sleep(K_MSEC(10));
                         ret = dmic_trigger(dmic_dev, DMIC_TRIGGER_START);
                         if (ret < 0) {
-                            LOG_ERR("DMIC recovery failed: %d", ret);
+                            (void)0;
                         } else {
                             dmic_flush_initial();
                             LOG_DBG("DMIC recovered");
@@ -1086,7 +1078,7 @@ void audio_recording_thread(void *p1, void *p2, void *p3)
                     }
                     continue;
                 }
-                LOG_ERR("DMIC read error: %d", ret);
+                (void)0;
                 stats.dropped_frames++;
                 self_aborted = !stop_requested;
                 break;
@@ -1112,7 +1104,6 @@ void audio_recording_thread(void *p1, void *p2, void *p3)
 
             /* Check encoder state */
             if (!opus_encoder) {
-                LOG_ERR("Opus encoder is NULL!");
                 k_mem_slab_free(&audio_mem_slab, buffer);
                 stats.dropped_frames++;
                 continue;
@@ -1138,7 +1129,7 @@ void audio_recording_thread(void *p1, void *p2, void *p3)
             buffer = NULL;
 
             if (encoded_bytes < 0) {
-                LOG_ERR("Opus encode error: %d", encoded_bytes);
+                (void)0;
                 stats.dropped_frames++;
                 continue;
             }
@@ -1186,7 +1177,7 @@ void audio_recording_thread(void *p1, void *p2, void *p3)
             if (current_storage_file.is_open) {
                 ret = storage_write_frame(&current_storage_file, opus_packet, encoded_bytes);
                 if (ret != 0) {
-                    LOG_ERR("SD write error (card full?): %d", ret);
+                    (void)0;
                     storage_close_file(&current_storage_file);
                     memset(&current_storage_file, 0, sizeof(current_storage_file));
                     /* Card full: stop recording cleanly + show on screen */
@@ -1255,7 +1246,6 @@ create_new_segment:
                     current_file_index++;
                     ret = storage_create_file(&current_storage_file, current_session_id, current_file_index);
                     if (ret != 0) {
-                        LOG_ERR("create new segment file: %d", ret);
                         current_file_index--;
                         /* Continue recording without storage */
                     } else {
@@ -1341,7 +1331,6 @@ static int init_opus_encoder(void)
     opus_encoder = opus_encoder_create(AUDIO_SAMPLE_RATE, opus_channels,
                        OPUS_APPLICATION_AUDIO, &err);
     if (!opus_encoder) {
-        LOG_ERR("create Opus encoder: %d", err);
         return err;
     }
 
@@ -1355,7 +1344,6 @@ static int init_opus_encoder(void)
     /* Set complexity from Kconfig (mode-specific) */
     err = opus_encoder_ctl(opus_encoder, OPUS_SET_COMPLEXITY(effective_complexity));
     if (err != OPUS_OK) {
-        LOG_ERR("set complexity: %d", err);
         return err;
     }
 
@@ -1423,7 +1411,6 @@ static int init_speex_preprocessor(void)
     /* Create preprocessor state */
     speex_pp = speex_preprocess_state_init(AUDIO_OPUS_FRAME_SIZE, AUDIO_SAMPLE_RATE);
     if (!speex_pp) {
-        LOG_ERR("Failed to create SpeexDSP preprocessor");
         return -ENOMEM;
     }
 

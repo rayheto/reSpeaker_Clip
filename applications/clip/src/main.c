@@ -40,7 +40,7 @@
 #include "usb_cdc.h"
 #include "rtc_stream.h"
 
-LOG_MODULE_REGISTER(main, LOG_LEVEL_WRN); /* flash budget: INF kept for
+LOG_MODULE_REGISTER(main, LOG_LEVEL_NONE); /* flash budget: INF kept for
  * battery/wifi/storage/button/audio */
 
 /* Global context */
@@ -152,27 +152,23 @@ int clip_init(void)
     /* Initialize configuration (will set defaults and load from storage) */
     err = config_init();
     if (err) {
-        LOG_WRN("Config init failed: %d, using defaults", err);
         /* Continue anyway - config is optional */
     }
 
     /* Initialize battery monitoring before display so first render has real data */
     err = battery_init();
     if (err) {
-        LOG_WRN("Battery init failed: %d", err);
         /* Continue anyway - battery is optional */
     }
 
     /* Initialize haptic motor before display (boot animation uses it) */
     err = haptic_init();
     if (err) {
-        LOG_WRN("Haptic init failed: %d", err);
     }
 
     /* Initialize display early (before slow BLE init) to light up screen */
     err = display_init();
     if (err) {
-        LOG_WRN("Display init failed: %d", err);
         /* Continue anyway - display is optional */
     }
 
@@ -182,56 +178,48 @@ int clip_init(void)
     /* Initialize BLE (bt_enable is slow, display is already showing) */
     err = ble_init();
     if (err) {
-        LOG_ERR("BLE init failed: %d", err);
         return err;
     }
 
     /* Initialize transport layer */
     err = transport_init();
     if (err) {
-        LOG_ERR("Transport init failed: %d", err);
         return err;
     }
 
     /* Initialize BLE transport (now that BLE is ready) */
     err = transport_ble_init();
     if (err) {
-        LOG_ERR("BLE transport init failed: %d", err);
         return err;
     }
 
     /* Register BLE transport */
     err = transport_register(transport_ble_get());
     if (err) {
-        LOG_ERR("BLE transport register failed: %d", err);
         return err;
     }
 
     /* Initialize UDP transport */
     err = transport_udp_init();
     if (err) {
-        LOG_WRN("UDP transport init failed: %d", err);
         /* Continue anyway - UDP is optional */
     }
 
     /* Register UDP transport */
     err = transport_register(transport_udp_get());
     if (err) {
-        LOG_WRN("UDP transport register failed: %d", err);
         /* Continue anyway - UDP is optional */
     }
 
     /* Initialize audio subsystem */
     err = audio_init();
     if (err) {
-        LOG_ERR("Audio init failed: %d", err);
         return err;
     }
 
     /* Initialize storage subsystem */
     err = storage_init();
     if (err) {
-        LOG_WRN("Storage init failed: %d", err);
         /* No SD: the FS log backend below is never activated, so make the
          * idle-power-off gate see "off" even in a debug build. */
         clip_log_fs_set_active(false);
@@ -248,10 +236,12 @@ int clip_init(void)
             if (IS_ENABLED(CONFIG_CLIP_LOG_FS_DEFAULT_ON)) {
                 /* Debug: FS log on by default (WRN+ERR to /SD:/LOG) */
                 log_backend_activate(fs_be, NULL);
+#if defined(CONFIG_LOG_RUNTIME_FILTERING)
                 uint32_t src_cnt = log_src_cnt_get(0);
                 for (uint32_t i = 0; i < src_cnt; i++) {
                     log_filter_set(fs_be, 0, (int16_t)i, LOG_LEVEL_INF);
                 }
+#endif
                 clip_log_fs_set_active(true);
             } else {
                 /* Production: FS log off (enable via AT+LOG) */
@@ -265,62 +255,61 @@ int clip_init(void)
     /* Initialize USB CDC ACM + MSC (serial port + SD card drive) */
     err = usb_cdc_init();
     if (err) {
-        LOG_WRN("USB init failed: %d", err);
     }
 
     /* Initialize transfer subsystem */
     err = transfer_init();
     if (err) {
-        LOG_WRN("Transfer init failed: %d", err);
         /* Continue anyway - transfer is optional */
     }
 
     /* Initialize RTC streaming (registers the audio data callback) */
     err = rtc_stream_init();
     if (err) {
-        LOG_WRN("RTC stream init failed: %d", err);
         /* Continue anyway - RTC is optional */
     }
 
     /* Initialize WiFi subsystem */
     err = wifi_init();
     if (err) {
-        LOG_WRN("WiFi init failed: %d", err);
         /* Continue anyway - WiFi is optional */
     }
 
     /* Initialize WiFi UDP server */
     err = wifi_udp_init();
     if (err) {
-        LOG_WRN("WiFi UDP init failed: %d", err);
         /* Continue anyway - UDP is optional */
+    }
+
+    /* Restore the persistent AT+UDP sync token AFTER the server address has
+     * been refreshed from settings (udp_push_refresh() clears a token when
+     * no server is configured). */
+    udp_push_refresh();
+    if (udp_push_server_configured()) {
+        (void)udp_push_set_sync_token(config_get_udp_sync_token());
     }
 
     /* Register AT commands BEFORE starting server thread */
     err = at_commands_register();
     if (err) {
-        LOG_ERR("AT commands register failed: %d", err);
         return err;
     }
 
     /* Initialize AT server (commands must be registered first) */
     err = at_server_init();
     if (err) {
-        LOG_ERR("AT server init failed: %d", err);
         return err;
     }
 
     /* Initialize button handler */
     err = button_init();
     if (err) {
-        LOG_WRN("Button init failed: %d", err);
         /* Continue anyway - button is optional */
     }
 
     /* Initialize event dispatcher (depends on audio, haptic, display, wifi) */
     err = clip_event_init();
     if (err) {
-        LOG_ERR("Event dispatcher init failed: %d", err);
         return err;
     }
 
@@ -499,6 +488,11 @@ int main(void)
         LOG_ERR("Application init failed: %d", err);
         return err;
     }
+
+    /* Resume any persisted reset transaction / new-owner handoff cleanup
+     * now that the event dispatcher and main loop are ready. */
+    at_commands_reset_resume();
+    ble_owner_handoff_resume();
 
     /* Enter main loop */
     clip_main_loop();

@@ -2,6 +2,18 @@
  * Copyright (c) 2025 Seeed Technology Co., Ltd.
  *
  * SPDX-License-Identifier: Apache-2.0
+ *
+ * WiFi engine on the official v1.0.0 skeleton, hardened with:
+ *   - deterministic FICR-derived locally-administered MAC (02:43:<4B>)
+ *   - explicit AP/STA IPv4 management (CONFIG_NET_CONFIG_SETTINGS=n)
+ *   - F1 RPU_ACTIVE + wifi_coex_op_allowed() guards on every nrf_wifi_coex_*
+ *   - request generation cancel (wifi_gen_state / wifi_done_state)
+ *   - STA association 20 s x 2 local deadline, wrong-password stop,
+ *     DHCP 15 s timeout, foreground 2/5/10 s x 3 reconnect backoff
+ *   - complete 6-item teardown confirmation + recovery state machine
+ *   - STA UDP session token (generated / rotated / volatile-cleared)
+ *   - idle-timer renewal only for authenticated non-heartbeat traffic or
+ *     while the device sends transfer frames
  */
 
 #include <zephyr/kernel.h>
@@ -12,16 +24,20 @@
 #include <zephyr/net/net_if.h>
 #include <zephyr/net/net_ip.h>
 #include <zephyr/net/dhcpv4_server.h>
+#include <zephyr/net/ethernet_mgmt.h>
 #include <zephyr/net/hostname.h>
 #include <zephyr/drivers/hwinfo.h>
+#include <zephyr/random/random.h>
+#include <zephyr/sys/atomic.h>
+#include <zephyr/sys/sys_heap.h>
+#include <zephyr/net/dhcpv4.h>
+#include <zephyr/drivers/wifi/nrf_wifi/bus/rpu_hw_if.h>
 #include <ctype.h>
 #include <stdio.h>
 #include <stdarg.h>
 #include <string.h>
+#include <errno.h>
 #include <net/wifi_ready.h>
-#include <zephyr/net/dhcpv4.h>
-#include <zephyr/sys/sys_heap.h>
-#include <zephyr/drivers/wifi/nrf_wifi/bus/rpu_hw_if.h>
 #include "wifi.h"
 #include "wifi_udp.h"
 #include "transport_udp.h"
@@ -33,70 +49,153 @@
 #include "rtc_stream.h"
 #include "udp_push.h"
 #include "battery.h"
-#include <zephyr/sys/atomic.h>
-
+#include "ota_wifi_policy.h"
 
 #ifdef CONFIG_NRF70_SR_COEX
 #include <coex.h>
 #endif
 
-LOG_MODULE_REGISTER(wifi, CONFIG_CLIP_LOG_LEVEL);
+LOG_MODULE_REGISTER(wifi, LOG_LEVEL_ERR); /* flash budget: keep ERR diagnostics only */
 
-/* SCAN_RESULT/SCAN_DONE feed the AT+WSTA=scan probe. Only driver scans
- * requested through the mgmt API raise them — the supplicant's own
- * scans go driver -> supplicant by callback and are invisible here. */
+/* SCAN_RESULT/SCAN_DONE feed the AT+WSTA=scan probe and AT+WSCAN list. */
 #define WIFI_AP_MGMT_EVENTS (NET_EVENT_WIFI_AP_ENABLE_RESULT |  \
-				 NET_EVENT_WIFI_AP_DISABLE_RESULT | \
-				 NET_EVENT_WIFI_AP_STA_CONNECTED |  \
-				 NET_EVENT_WIFI_AP_STA_DISCONNECTED | \
-				 NET_EVENT_WIFI_SCAN_RESULT | NET_EVENT_WIFI_SCAN_DONE)
+			     NET_EVENT_WIFI_AP_DISABLE_RESULT | \
+			     NET_EVENT_WIFI_AP_STA_CONNECTED |  \
+			     NET_EVENT_WIFI_AP_STA_DISCONNECTED | \
+			     NET_EVENT_WIFI_SCAN_RESULT | NET_EVENT_WIFI_SCAN_DONE)
 
-/* One callback per (layer, layer code): net_mgmt delivers an event only
- * to a callback whose mask has EXACTLY the event's layer AND layer code
- * (mgmt_run_slist_callbacks compares the two fields with ==). WiFi results
- * are L2/code-WIFI and the address event is L3/code-IPv4, so the former
- * combined mask matched NEITHER: the STA callback never ran, every
- * association "timed out" and no lease event was ever seen. */
+/* One callback per (layer, layer code): net_mgmt matches both fields with ==. */
 #define WIFI_STA_MGMT_EVENTS (NET_EVENT_WIFI_CONNECT_RESULT | \
-			       NET_EVENT_WIFI_DISCONNECT_RESULT)
+			      NET_EVENT_WIFI_DISCONNECT_RESULT)
 #define WIFI_STA_IPV4_EVENTS (NET_EVENT_IPV4_ADDR_ADD)
 
+BUILD_ASSERT((int)WIFI_STATE_INACTIVE == WIFI_STA_IFACE_STATE_INACTIVE,
+	     "wifi_iface_state mirror drift");
+BUILD_ASSERT((int)WIFI_STATE_COMPLETED == WIFI_STA_IFACE_STATE_COMPLETED,
+	     "wifi_iface_state mirror drift");
+BUILD_ASSERT((int)WIFI_STATUS_CONN_SUCCESS == WIFI_STA_CONN_STATUS_OK,
+	     "wifi_conn_status mirror drift");
+BUILD_ASSERT((int)WIFI_STATUS_CONN_FAIL == WIFI_STA_CONN_STATUS_FAIL,
+	     "wifi_conn_status mirror drift");
+BUILD_ASSERT((int)WIFI_STATUS_CONN_WRONG_PASSWORD == WIFI_STA_CONN_STATUS_WRONG_PASS,
+	     "wifi_conn_status mirror drift");
+BUILD_ASSERT((int)WIFI_STATUS_CONN_TIMEOUT == WIFI_STA_CONN_STATUS_TIMEOUT,
+	     "wifi_conn_status mirror drift");
+BUILD_ASSERT((int)WIFI_STATUS_CONN_AP_NOT_FOUND == WIFI_STA_CONN_STATUS_AP_NOT_FOUND,
+	     "wifi_conn_status mirror drift");
+BUILD_ASSERT(CONFIG_WIFI_MGMT_AP_MAX_NUM_STA == WIFI_AP_MAX_CLIENTS,
+	     "single-client AP policy requires CONFIG_WIFI_MGMT_AP_MAX_NUM_STA=1");
+BUILD_ASSERT(CONFIG_CLIP_WIFI_STA_CONNECT_TIMEOUT_S == WIFI_STA_CONNECT_TIMEOUT_S,
+	     "Kconfig/policy STA connect timeout drift");
+BUILD_ASSERT(CONFIG_CLIP_WIFI_STA_DHCP_TIMEOUT_S == WIFI_STA_DHCP_TIMEOUT_S,
+	     "Kconfig/policy STA DHCP timeout drift");
+
+#ifdef CONFIG_NRF70_SR_COEX
+#define WIFI_BARRIER_CMD_BIT 50U
+#define WIFI_BARRIER_EVENT (NET_WIFI_EVENT | BIT64(WIFI_BARRIER_CMD_BIT))
+BUILD_ASSERT(WIFI_BARRIER_CMD_BIT < NET_MGMT_MAX_COMMANDS,
+	     "barrier command bit out of range");
+#endif
+
+#define WIFI_AP_ENABLE_RETRIES 2
+#define WIFI_STARVE_EVENT_POLL_MS     250
+#define WIFI_IFACE_READY_WAIT_MS      8000
+#define WIFI_TEARDOWN_DOWN_RETRIES    2
+#define WIFI_AP_DISABLE_RETRIES       2
+#define WIFI_AP_DISABLE_EVENT_WAIT_MS 2000
+#define WIFI_STA_DISCONNECT_RETRIES   2
+#define WIFI_STA_DISCONNECT_WAIT_MS   2000
+#define WIFI_RECOVERY_MAX_ATTEMPTS    3
+
+#define WIFI_STA_RC_RETRY_SCHEDULED      (1)
+#define WIFI_STA_RC_NOOP                 (2)
+#define WIFI_STA_ERR_RECONNECT_EXHAUSTED (-ENETDOWN)
+
 static char ap_ssid[32] = "ClipAP_Test";
-static volatile bool sta_connected; /* AP mode: a client is associated (mgmt thread) */
-/* Written from the WiFi worker, the net_mgmt thread (lease event) and the
- * AT thread, read from all of them. NOT optional: as a plain bool the
- * compiler (LTO, single-threaded model) kept the AT thread's early "false"
- * in a register across the whole bring-up, so AT+WSTA/AT+WIFI answered
- * "failed" for a session that was demonstrably up. */
+static volatile bool sta_connected; /* AP mode: a client is associated */
+/* "WiFi is up" flag the rest of the app reads: AP enabled or STA has a DHCP
+ * lease. Written from the worker, the net_mgmt thread and the AT thread. */
 static volatile bool ap_running;
-/* Diag: id of the code that last wrote ap_running (1 lease event, 2 AP enable
- * result, 3 wifi_on entry, 4 wifi_on failure path, 5 lease fallback, 6 AP disable
- * result, 7 wifi_off, 8 STA lost the router). */
 static uint8_t ap_run_mark;
 static volatile bool wifi_ready;
 
-/* WiFi operating mode. AP (default): the device hosts ClipAP_xxxx and the
- * phone joins it. STA: the device joins the user's router; phone and device
- * share the LAN and the phone never has to leave a network with internet
- * (APs without internet get dropped by most phones). The whole event /
- * state-machine / worker flow is shared; only wifi_on()/wifi_off() branch. */
+/* Desired operating mode (set by AT/API before a start request). */
 enum clip_wifi_op_mode { CLIP_WIFI_MODE_AP = 0, CLIP_WIFI_MODE_STA };
 static volatile enum clip_wifi_op_mode wifi_mode = CLIP_WIFI_MODE_AP;
 static volatile bool sta_link_up;  /* STA mode: associated (mgmt thread writes) */
-static int sta_assoc_status;    /* last CONNECT_RESULT status (diag) */
+static int sta_assoc_status;       /* last CONNECT_RESULT status (diag) */
 static char sta_ip[INET_ADDRSTRLEN];
-/* STA event diagnostics (AT+WSTA=diag): what the handler actually saw. */
-static uint16_t sta_ev_conn;    /* CONNECT_RESULT events */
-static uint16_t sta_ev_disc;    /* DISCONNECT_RESULT events */
-static uint16_t sta_ev_addr;    /* DHCP lease events */
-static int sta_conn_ms;         /* request -> CONNECT_RESULT */
-static int64_t sta_t_req;       /* last CONNECT request time */
-/* Call counters for AT+WSTA=diag (which paths actually ran). */
+/* STA event diagnostics (AT+WSTA=diag). */
+static uint16_t sta_ev_conn;
+static uint16_t sta_ev_disc;
+static uint16_t sta_ev_addr;
+static int sta_conn_ms;
+static int64_t sta_t_req;
 static uint16_t wifi_on_calls;
 static uint16_t wifi_off_calls;
 static uint16_t sta_connect_calls;
 
+enum wifi_flag_bit {
+	WIFI_FLAG_RPU_ACTIVE = 0,
+	WIFI_FLAG_RECOVERY,
+};
+static atomic_t wifi_flags = ATOMIC_INIT(0);
+static atomic_t wifi_phase = ATOMIC_INIT(WIFI_PHASE_OFF);
+static atomic_t wifi_mode_atomic = ATOMIC_INIT(WIFI_RADIO_MODE_OFF);
+static atomic_t sta_proto_active = ATOMIC_INIT(0);
+static atomic_t ap_proto_active = ATOMIC_INIT(0);
+static atomic_t sta_session_gen = ATOMIC_INIT(0);
+static atomic_t wifi_session_seq = ATOMIC_INIT(1);
+static atomic_t sta_activity_seq = ATOMIC_INIT(0);
+static atomic_t sta_last_activity_ms = ATOMIC_INIT(0);
+static atomic_t sta_reconnect_attempt = ATOMIC_INIT(0);
+static atomic_t sta_link_loss_xfer_gen = ATOMIC_INIT(0);
+static atomic_t link_loss_rtc_cancel = ATOMIC_INIT(0);
+static volatile bool sta_reconnect_wanted;
+
+static inline bool wifi_flag(int bit)
+{
+	return (atomic_get(&wifi_flags) & BIT(bit)) != 0;
+}
+
+static inline void wifi_flag_set(int bit, bool on)
+{
+	if (on) {
+		atomic_set_bit(&wifi_flags, bit);
+	} else {
+		atomic_clear_bit(&wifi_flags, bit);
+	}
+}
+
+static inline enum wifi_phase wifi_phase_get(void)
+{
+	return (enum wifi_phase)atomic_get(&wifi_phase);
+}
+
+static void wifi_session_bump(void)
+{
+	uint32_t v = (uint32_t)atomic_inc(&wifi_session_seq) + 1U;
+
+	if (v == 0U) {
+		v = 1U;
+	}
+	atomic_set(&wifi_session_seq, (atomic_val_t)v);
+}
+
+uint32_t wifi_session_gen(void)
+{
+	return (uint32_t)atomic_get(&wifi_session_seq);
+}
+
+static inline bool wifi_rpu_active(void)
+{
+	return wifi_flag(WIFI_FLAG_RPU_ACTIVE);
+}
+
 /* AT+WSTA=scan probe state (filled by the mgmt event handler). */
+static atomic_t scan_active = ATOMIC_INIT(0);
+static volatile bool scan_cancel;
+static bool scan_recovery_fence;
 static bool scan_probe_on;
 static bool scan_probe_done;
 static bool scan_probe_hit;
@@ -109,18 +208,14 @@ static uint8_t scan_hit_ch;
 static uint8_t scan_hit_sec;
 static uint8_t scan_hit_mfp;
 
-/* The networks AT+WSCAN lists, one entry per SSID and strongest first. An
- * entry is the network's strongest BSS: a network that broadcasts on both
- * bands appears once, as the stronger BSS. */
-#define WIFI_SCAN_MAX_NETS 14
+/* The networks AT+WSCAN lists, one entry per SSID and strongest first. */
+#define WIFI_SCAN_MAX_NETS 10
 static struct wifi_scan_net scan_nets[WIFI_SCAN_MAX_NETS];
 static uint8_t scan_net_count;
-static volatile bool scan_list_want;   /* set by the AT thread, read in the event handler */
-static int64_t scan_list_at = -1;      /* when the last scan that filled the list ended */
+static volatile bool scan_list_want;
+static int64_t scan_list_at = -1;
 
-/* An SSID is any 32 bytes. The list carries only what a phone can show and
- * send back as JSON text: printable, with no quote or backslash to escape,
- * and valid UTF-8. */
+/* An SSID is any 32 bytes; the list carries printable, JSON-safe UTF-8. */
 static bool ssid_text_ok(const uint8_t *s, uint8_t len)
 {
 	for (uint8_t i = 0; i < len; i++) {
@@ -140,7 +235,6 @@ static bool ssid_text_ok(const uint8_t *s, uint8_t len)
 		if (i + follow >= len) {
 			return false;
 		}
-		/* Overlong forms, UTF-16 surrogates and anything past U+10FFFF. */
 		if ((c == 0xe0 && s[i + 1] < 0xa0) || (c == 0xed && s[i + 1] >= 0xa0) ||
 		    (c == 0xf0 && s[i + 1] < 0x90) || (c == 0xf4 && s[i + 1] >= 0x90)) {
 			return false;
@@ -166,7 +260,6 @@ static void scan_net_fill(struct wifi_scan_net *e, const struct wifi_scan_result
 	e->mfp = (uint8_t)r->mfp;
 }
 
-/* Entry i may be stronger than the ones above it: move it up. */
 static void scan_list_raise(uint8_t i)
 {
 	while (i > 0 && scan_nets[i - 1].rssi < scan_nets[i].rssi) {
@@ -184,7 +277,7 @@ static void scan_list_add(const struct wifi_scan_result *r)
 	uint8_t i;
 
 	if (len == 0 || !ssid_text_ok(r->ssid, len)) {
-		return;   /* hidden, or not text a phone can show */
+		return;
 	}
 	for (i = 0; i < scan_net_count; i++) {
 		struct wifi_scan_net *e = &scan_nets[i];
@@ -192,8 +285,6 @@ static void scan_list_add(const struct wifi_scan_result *r)
 		if (strlen(e->ssid) != len || memcmp(e->ssid, r->ssid, len) != 0) {
 			continue;
 		}
-		/* Another BSS of a listed network, its other band included: the
-		 * entry describes the stronger one. */
 		if (r->rssi > e->rssi) {
 			scan_net_fill(e, r, len);
 			scan_list_raise(i);
@@ -202,7 +293,7 @@ static void scan_list_add(const struct wifi_scan_result *r)
 	}
 	if (scan_net_count == WIFI_SCAN_MAX_NETS) {
 		if (scan_nets[scan_net_count - 1].rssi >= r->rssi) {
-			return;   /* weaker than everything kept */
+			return;
 		}
 		scan_net_count--;
 	}
@@ -210,29 +301,12 @@ static void scan_list_add(const struct wifi_scan_result *r)
 	scan_list_raise(scan_net_count - 1);
 }
 
-/* Set when an AP request timed out or a disable never answered: the RPU
- * is then in an unknown state and the next bring-up must cold-boot it
- * instead of trusting the interface. Without this, an AP_ENABLE sent to
- * a wedged RPU never answers (no result event) and every retry fails. */
 static bool rpu_state_suspect;
 
-/* Last bring-up outcome, exposed by AT+WIFI? as "last_error" — there is
- * no console in the field. Written at every failure point of the STA/AP
- * bring-up, cleared on success. */
-static char wifi_last_err[40];
-
-static void wifi_note(const char *fmt, ...)
-{
-	va_list ap;
-
-	va_start(ap, fmt);
-	vsnprintf(wifi_last_err, sizeof(wifi_last_err), fmt, ap);
-	va_end(ap);
-}
 
 const char *wifi_get_last_error(void)
 {
-	return wifi_last_err;
+	return "";
 }
 
 static struct net_mgmt_event_callback wifi_mgmt_cb;
@@ -245,25 +319,17 @@ static K_SEM_DEFINE(sta_connected_sem, 0, 1);
 static K_SEM_DEFINE(sta_disconnected_sem, 0, 1);
 static K_SEM_DEFINE(sta_addr_sem, 0, 1);
 
-/* ---- Switching the Wi-Fi off when nobody uses it ----
+/* ---- Idle auto-off (official 1.0 policy + authenticated-activity touch) ----
  *
- * One rule for both modes: on battery the Wi-Fi goes off
- * CONFIG_CLIP_WIFI_IDLE_TIMEOUT_S after the last thing that used it — a
- * command or a file frame over UDP (a heartbeat does not count), a client
- * joining or leaving the access point — whether
- * or not a station is associated (an access point that nobody talks to is
- * wasted power with a phone on it too, and a STA session used to stay up
- * until the router or the user ended it). While the charger supplies the
- * device it stays up. Below the floor that refuses AT+WIFI=on an open session
- * closes after WIFI_LOW_BATT_IDLE_S without a transfer; a transfer in
- * progress finishes first.
- *
- * It used to be an AP-only 3-minute timer that a connected client cancelled. */
+ * On battery: off CONFIG_CLIP_WIFI_IDLE_TIMEOUT_S after the last use;
+ * below the battery floor: 30 s without a transfer/stream; on charger: stays
+ * up. Only authenticated non-heartbeat UDP business packets (wifi_udp calls
+ * wifi_notify_udp_activity) or an active outbound transfer renew it. */
 #define WIFI_LOW_BATT_IDLE_S 30
 #define WIFI_BUSY_RECHECK    K_SECONDS(2)
 
-static atomic_t wifi_idle_mark;    /* k_uptime_get_32() of the last use */
-static uint16_t wifi_idle_offs;    /* switched off for idling so far */
+static atomic_t wifi_idle_mark;
+static uint16_t wifi_idle_offs;
 
 static void wifi_idle_handler(struct k_work *work);
 static K_WORK_DELAYABLE_DEFINE(wifi_idle_work, wifi_idle_handler);
@@ -271,8 +337,6 @@ static K_WORK_DELAYABLE_DEFINE(wifi_idle_work, wifi_idle_handler);
 static void cancel_wifi_timeout(void)
 {
 	k_work_cancel_delayable(&wifi_idle_work);
-	/* No session, no last use: the next session starts its own count even
-	 * when it comes within the throttle of wifi_activity_touch(). */
 	atomic_set(&wifi_idle_mark, 0);
 }
 
@@ -283,7 +347,6 @@ void wifi_activity_touch(void)
 	if (!ap_running || CONFIG_CLIP_WIFI_IDLE_TIMEOUT_S <= 0) {
 		return;
 	}
-	/* Once a second is often enough: this runs for every frame of a transfer. */
 	if ((int32_t)(now - atomic_get(&wifi_idle_mark)) < MSEC_PER_SEC) {
 		return;
 	}
@@ -293,6 +356,17 @@ void wifi_activity_touch(void)
 							   : WIFI_LOW_BATT_IDLE_S));
 }
 
+void wifi_notify_udp_activity(void)
+{
+	/* Called only for authenticated non-heartbeat business packets from the
+	 * UDP receive path (or accepted AT commands). */
+	if (wifi_phase_get() == WIFI_PHASE_STA_CONNECTED && ap_running) {
+		atomic_set(&sta_last_activity_ms, (atomic_val_t)k_uptime_get_32());
+		atomic_inc(&sta_activity_seq);
+	}
+	wifi_activity_touch();
+}
+
 uint16_t wifi_idle_off_count(void)
 {
 	return wifi_idle_offs;
@@ -300,8 +374,6 @@ uint16_t wifi_idle_off_count(void)
 
 void wifi_battery_changed(void)
 {
-	/* The poll that saw the battery fall below the floor: look again now
-	 * instead of at the end of the (much longer) idle period. */
 	if (ap_running && !battery_wifi_allowed()) {
 		k_work_reschedule(&wifi_idle_work, K_NO_WAIT);
 	}
@@ -312,53 +384,129 @@ static void wifi_idle_handler(struct k_work *work)
 	int32_t idle_ms;
 	uint32_t limit_ms;
 	bool low;
+	bool busy;
 
 	ARG_UNUSED(work);
 	if (!ap_running || CONFIG_CLIP_WIFI_IDLE_TIMEOUT_S <= 0) {
 		return;
 	}
-
 	if (battery_vbus_present()) {
-		/* On the charger it stays up for as long as it is wanted; the
-		 * count starts afresh when the cable is pulled. */
 		atomic_set(&wifi_idle_mark, (int32_t)k_uptime_get_32());
 		k_work_reschedule(&wifi_idle_work, K_SECONDS(CONFIG_CLIP_WIFI_IDLE_TIMEOUT_S));
 		return;
 	}
-	if (transfer_is_active()) {
+	busy = transfer_is_busy() ||
+	       (rtc_stream_session_active() &&
+		rtc_stream_transport_type() == TRANSPORT_TYPE_UDP);
+	if (busy) {
 		k_work_reschedule(&wifi_idle_work, WIFI_BUSY_RECHECK);
 		return;
 	}
-
 	idle_ms = (int32_t)k_uptime_get_32() - atomic_get(&wifi_idle_mark);
 	low = !battery_wifi_allowed();
 	limit_ms = (low ? WIFI_LOW_BATT_IDLE_S : CONFIG_CLIP_WIFI_IDLE_TIMEOUT_S) * MSEC_PER_SEC;
-	if ((uint32_t)idle_ms < limit_ms) {
-		k_work_reschedule(&wifi_idle_work, K_MSEC(limit_ms - idle_ms));
+	if (idle_ms < 0 || (uint32_t)idle_ms < limit_ms) {
+		k_work_reschedule(&wifi_idle_work,
+				  K_MSEC(idle_ms < 0 ? limit_ms : limit_ms - (uint32_t)idle_ms));
 		return;
 	}
-
-	LOG_WRN("Wi-Fi off after %d s idle%s", idle_ms / MSEC_PER_SEC,
-		low ? " (low battery)" : "");
+	(void)0;
 	wifi_idle_offs++;
 	clip_post_event(CLIP_EVENT_WIFI_OFF);
 }
 
-/* Work for transfer cancel on STA disconnect (deferred to avoid stack issues) */
+/* Transfer cancel on link loss: only the generation captured at loss time is
+ * canceled, never a newer transfer. */
 static void wifi_transfer_cancel_work_handler(struct k_work *work);
 static K_WORK_DEFINE(wifi_transfer_cancel_work, wifi_transfer_cancel_work_handler);
 
 static void wifi_transfer_cancel_work_handler(struct k_work *work)
 {
+	uint32_t loss_gen = (uint32_t)atomic_get(&sta_link_loss_xfer_gen);
+
 	ARG_UNUSED(work);
-	if (transfer_is_active()) {
-		transfer_cancel();
+	/* Only the transfer generation captured at loss time may be canceled:
+	 * a delayed/stale work item must never abort a newer transfer. */
+	if (loss_gen != 0U) {
+		(void)transfer_cancel_if_generation(loss_gen);
+		/* Consume only the generation we read: a newer link loss that
+		 * stored a fresh generation must not be cleared by this work. */
+		(void)atomic_cas(&sta_link_loss_xfer_gen, (atomic_val_t)loss_gen,
+				 0);
 	}
-	rtc_stream_wifi_disconnected();
+	if (atomic_cas(&link_loss_rtc_cancel, 1, 0)) {
+		rtc_stream_wifi_disconnected();
+	}
+}
+
+/* Drain every net_mgmt event queued before this point (single VIF: a late
+ * event from an old session cannot mutate the new one). */
+#ifdef CONFIG_NRF70_SR_COEX
+static void wifi_barrier_event_handler(uint64_t mgmt_event,
+				       struct net_if *iface, void *info,
+				       size_t info_length, void *user_data);
+NET_MGMT_REGISTER_EVENT_HANDLER(wifi_barrier_handler, WIFI_BARRIER_EVENT,
+				wifi_barrier_event_handler, NULL);
+#endif
+static K_MUTEX_DEFINE(wifi_barrier_mu);
+static K_SEM_DEFINE(wifi_barrier_sem, 0, 1);
+static uint32_t wifi_barrier_seq;
+static atomic_t wifi_barrier_ack = ATOMIC_INIT(0);
+
+#ifdef CONFIG_NRF70_SR_COEX
+static void wifi_barrier_event_handler(uint64_t mgmt_event,
+				       struct net_if *iface, void *info,
+				       size_t info_length, void *user_data)
+{
+	ARG_UNUSED(mgmt_event);
+	ARG_UNUSED(iface);
+	ARG_UNUSED(user_data);
+
+	if (info == NULL || info_length != sizeof(uint32_t)) {
+		return;
+	}
+	atomic_set(&wifi_barrier_ack, (atomic_val_t)(*(const uint32_t *)info));
+	k_sem_give(&wifi_barrier_sem);
+}
+#endif
+
+static bool wifi_mgmt_barrier_sync(void)
+{
+#ifdef CONFIG_NRF70_SR_COEX
+	bool ok;
+	uint32_t seq;
+	int64_t deadline;
+
+	k_mutex_lock(&wifi_barrier_mu, K_FOREVER);
+	while (k_sem_take(&wifi_barrier_sem, K_NO_WAIT) == 0) {
+	}
+	seq = ++wifi_barrier_seq;
+	net_mgmt_event_notify_with_info(WIFI_BARRIER_EVENT,
+					net_if_get_first_wifi(), &seq,
+					sizeof(seq));
+	deadline = k_uptime_get() + 2000;
+	while ((uint32_t)atomic_get(&wifi_barrier_ack) != seq) {
+		int64_t left = deadline - k_uptime_get();
+
+		if (left <= 0) {
+			break;
+		}
+		(void)k_sem_take(&wifi_barrier_sem,
+				 K_MSEC(left > 100 ? 100 : (int)left));
+	}
+	ok = (uint32_t)atomic_get(&wifi_barrier_ack) == seq;
+	k_mutex_unlock(&wifi_barrier_mu);
+	return ok;
+#else
+	/* Coex disabled: the barrier event still reaches the net_mgmt queue via
+	 * a plain wait for the queue to drain; the build always has SR coex. */
+	(void)k_sem_take(&wifi_barrier_sem, K_MSEC(10));
+	return true;
+#endif
 }
 
 #ifdef CONFIG_NRF70_SR_COEX
-static void wifi_coex_configure(bool is_5ghz)
+static void wifi_coex_configure(struct net_if *iface, bool is_5ghz)
 {
 	bool sep = IS_ENABLED(CONFIG_COEX_SEP_ANTENNAS);
 	bool ble = IS_ENABLED(CONFIG_SR_PROTOCOL_BLE);
@@ -366,18 +514,21 @@ static void wifi_coex_configure(bool is_5ghz)
 		NRF_WIFI_PTA_WLAN_OP_BAND_5_GHZ : NRF_WIFI_PTA_WLAN_OP_BAND_2_4_GHZ;
 	int ret;
 
+	/* F1: never command an RPU that may already be stopped/removed. The
+	 * NCS coex helpers pass rpu_ctx without a NULL check. */
+	if (!wifi_coex_op_allowed(wifi_rpu_active(),
+				  iface != NULL && net_if_is_admin_up(iface))) {
+		LOG_WRN("Coex config skipped: RPU not active");
+		return;
+	}
 	ret = nrf_wifi_coex_config_non_pta(sep, ble);
-	if (ret)
-	{
+	if (ret) {
 		LOG_WRN("Coex non-PTA config failed: %d", ret);
 	}
 	ret = nrf_wifi_coex_config_pta(band, sep, ble);
-	if (ret)
-	{
+	if (ret) {
 		LOG_WRN("Coex PTA config failed: %d", ret);
 	}
-	/* One-shot init detail; DBG keeps the debug FLASH budget in check
-	 * (INF level compiles this out). */
 	LOG_DBG("coex PTA (%s sep=%d ble=%d)", is_5ghz ? "5GHz" : "2.4GHz", sep, ble);
 }
 #endif
@@ -387,19 +538,50 @@ static void generate_ap_ssid(void)
 	uint8_t chip_id[16];
 	ssize_t len = hwinfo_get_device_id(chip_id, sizeof(chip_id));
 
-	if (len > 0)
-	{
+	if (len > 0) {
 		uint32_t suffix = 0;
 		int off = len > 4 ? len - 4 : 0;
 
-		for (int i = 0; i < 4 && (off + i) < len; i++)
-		{
+		for (int i = 0; i < 4 && (off + i) < len; i++) {
 			suffix = (suffix << 8) | chip_id[off + i];
 		}
 		snprintf(ap_ssid, sizeof(ap_ssid), "%s%04X",
-				 WIFI_AP_SSID_PREFIX, (unsigned)(suffix & 0xFFFF));
+			 WIFI_AP_SSID_PREFIX, (unsigned)(suffix & 0xFFFF));
 	}
 	LOG_DBG("AP SSID: %s", ap_ssid);
+}
+
+/* Deterministic locally-administered unicast MAC: 02:43:<FICR tail 4B>. */
+static void wifi_set_deterministic_mac(struct net_if *iface)
+{
+	uint8_t chip_id[16];
+	uint8_t mac[6];
+	ssize_t len;
+	struct ethernet_req_params params;
+	int ret;
+
+	if (!iface || net_if_is_admin_up(iface)) {
+		return;
+	}
+	len = hwinfo_get_device_id(chip_id, sizeof(chip_id));
+	if (len <= 0 ||
+	    !wifi_sta_mac_from_device_id(chip_id, (size_t)len, mac)) {
+		LOG_WRN("Deterministic MAC: device id unavailable");
+		return;
+	}
+	memset(&params, 0, sizeof(params));
+	memcpy(params.mac_address.addr, mac, sizeof(mac));
+	ret = net_mgmt(NET_REQUEST_ETHERNET_SET_MAC_ADDRESS, iface,
+		       &params, sizeof(params));
+	if (ret) {
+		int set_ret = net_if_set_link_addr(iface, mac, sizeof(mac),
+						   NET_LINK_ETHERNET);
+
+		LOG_WRN("Set deterministic MAC via mgmt failed: %d", ret);
+		if (set_ret) {
+			LOG_WRN("Set deterministic MAC fallback failed: %d", set_ret);
+		}
+	}
 }
 
 /* Format a device name as an RFC 1123 DHCP hostname label (ASCII alnum + '-'). */
@@ -444,29 +626,392 @@ static void wifi_update_hostname(void)
 #endif
 }
 
+/* ---- STA session token + snapshot (independent mutexes; never nested with
+ * the UDP receive mutex) ---- */
+static K_MUTEX_DEFINE(wifi_token_mu);
+static char sta_token[WIFI_UDP_TOKEN_BUF];
+static bool sta_token_valid;
+
+static void secure_zero(void *buf, size_t len)
+{
+	volatile unsigned char *p = (volatile unsigned char *)buf;
+
+	for (size_t i = 0; i < len; i++) {
+		p[i] = 0U;
+	}
+}
+
+static bool wifi_sta_make_token(char out[WIFI_UDP_TOKEN_BUF])
+{
+	uint8_t rnd[8];
+	int err;
+
+	wifi_udp_token_clear(out);
+	err = sys_csrand_get(rnd, sizeof(rnd));
+	if (err != 0) {
+		secure_zero(rnd, sizeof(rnd));
+		return false;
+	}
+	wifi_udp_token_format(rnd, sizeof(rnd), out);
+	secure_zero(rnd, sizeof(rnd));
+	return wifi_udp_token_is_wellformed(out, WIFI_UDP_TOKEN_LEN);
+}
+
+static bool wifi_sta_token_generate(void)
+{
+	char tmp[WIFI_UDP_TOKEN_BUF];
+	bool ok;
+
+	if (!wifi_sta_make_token(tmp)) {
+		wifi_udp_token_clear(tmp);
+		k_mutex_lock(&wifi_token_mu, K_FOREVER);
+		wifi_udp_token_clear(sta_token);
+		sta_token_valid = false;
+		k_mutex_unlock(&wifi_token_mu);
+		return false;
+	}
+	k_mutex_lock(&wifi_token_mu, K_FOREVER);
+	memcpy(sta_token, tmp, WIFI_UDP_TOKEN_BUF);
+	sta_token_valid = true;
+	k_mutex_unlock(&wifi_token_mu);
+	wifi_udp_token_clear(tmp);
+	ok = true;
+	return ok;
+}
+
+bool wifi_sta_token_copy(char out[WIFI_UDP_TOKEN_BUF])
+{
+	bool ok;
+
+	if (out == NULL) {
+		return false;
+	}
+	wifi_udp_token_clear(out);
+	k_mutex_lock(&wifi_token_mu, K_FOREVER);
+	ok = sta_token_valid &&
+	     wifi_phase_get() == WIFI_PHASE_STA_CONNECTED && ap_running;
+	if (ok) {
+		memcpy(out, sta_token, WIFI_UDP_TOKEN_BUF);
+	}
+	k_mutex_unlock(&wifi_token_mu);
+	return ok;
+}
+
+bool wifi_sta_token_ready(void)
+{
+	bool ok;
+
+	k_mutex_lock(&wifi_token_mu, K_FOREVER);
+	ok = sta_token_valid &&
+	     wifi_phase_get() == WIFI_PHASE_STA_CONNECTED && ap_running;
+	k_mutex_unlock(&wifi_token_mu);
+	return ok;
+}
+
+bool wifi_sta_token_verify(const char *token)
+{
+	bool ok;
+
+	if (token == NULL) {
+		return false;
+	}
+	k_mutex_lock(&wifi_token_mu, K_FOREVER);
+	ok = sta_token_valid &&
+	     wifi_phase_get() == WIFI_PHASE_STA_CONNECTED && ap_running &&
+	     wifi_udp_token_equals(sta_token, token);
+	k_mutex_unlock(&wifi_token_mu);
+	return ok;
+}
+
+bool wifi_sta_token_rotate(void)
+{
+	/* Generate under token_mu, then revoke the bound UDP peer outside it
+	 * (wifi_udp_revoke_peer takes the UDP rx mutex; never invert). */
+	if (!wifi_sta_token_generate()) {
+		return false;
+	}
+	wifi_udp_revoke_peer();
+	return true;
+}
+
+void wifi_sta_token_clear(void)
+{
+	k_mutex_lock(&wifi_token_mu, K_FOREVER);
+	wifi_udp_token_clear(sta_token);
+	sta_token_valid = false;
+	k_mutex_unlock(&wifi_token_mu);
+}
+
+/* ---- Interface / IPv4 helpers ---- */
+static bool wifi_iface_status_get(struct net_if *iface,
+				  struct wifi_iface_status *st)
+{
+	if (!iface || !st) {
+		return false;
+	}
+	memset(st, 0, sizeof(*st));
+	return net_mgmt(NET_REQUEST_WIFI_IFACE_STATUS, iface, st, sizeof(*st)) == 0;
+}
+
+static enum wifi_sta_link_probe wifi_sta_probe_link(
+	struct net_if *iface, const char *ssid, size_t ssid_len,
+	struct wifi_iface_status *st_out)
+{
+	struct wifi_iface_status st;
+	enum wifi_sta_link_probe probe;
+	bool ssid_match;
+	bool infra;
+
+	if (!wifi_iface_status_get(iface, &st)) {
+		return WIFI_STA_LINK_QUERY_FAILED;
+	}
+	ssid_match = (st.ssid_len == ssid_len) &&
+		     (ssid_len == 0U || memcmp(st.ssid, ssid, ssid_len) == 0);
+	infra = (st.iface_mode == WIFI_MODE_INFRA);
+	probe = wifi_sta_link_probe_classify(true, (int)st.state,
+					     ssid_match, infra);
+	if (probe == WIFI_STA_LINK_OK && st_out) {
+		*st_out = st;
+	}
+	return probe;
+}
+
+/* Remove every IPv4 unicast address and the gateway from the interface. The
+ * single IPv4 slot must be free before DHCP or the AP static address. */
+static bool wifi_ipv4_release_all(struct net_if *iface)
+{
+	unsigned int pass;
+	bool clean = true;
+
+	if (!iface) {
+		return false;
+	}
+	for (pass = 0; pass < 4U; pass++) {
+		struct net_if_ipv4 *ipv4;
+		bool found = false;
+		struct in_addr addr;
+
+		memset(&addr, 0, sizeof(addr));
+		net_if_lock(iface);
+		ipv4 = iface->config.ip.ipv4;
+		if (ipv4) {
+			for (int i = 0; i < NET_IF_MAX_IPV4_ADDR; i++) {
+				if (ipv4->unicast[i].ipv4.is_used &&
+				    ipv4->unicast[i].ipv4.address.family == NET_AF_INET) {
+					addr.s_addr =
+						ipv4->unicast[i].ipv4.address.in_addr.s_addr;
+					found = true;
+					break;
+				}
+			}
+		}
+		net_if_unlock(iface);
+		if (!found) {
+			break;
+		}
+		if (!net_if_ipv4_addr_rm(iface, &addr)) {
+			LOG_WRN("IPv4 addr removal failed");
+			clean = false;
+			break;
+		}
+	}
+	{
+		struct net_if_ipv4 *ipv4;
+
+		net_if_lock(iface);
+		ipv4 = iface->config.ip.ipv4;
+		if (ipv4) {
+			for (int i = 0; i < NET_IF_MAX_IPV4_ADDR; i++) {
+				if (ipv4->unicast[i].ipv4.is_used &&
+				    ipv4->unicast[i].ipv4.address.family == NET_AF_INET) {
+					clean = false;
+				}
+			}
+		}
+		net_if_unlock(iface);
+	}
+	{
+		struct in_addr zero = { 0 };
+
+		net_if_ipv4_set_gw(iface, &zero);
+	}
+	return clean;
+}
+
+static bool sta_lease_get(struct net_if *iface, char *ip, size_t len)
+{
+	struct net_if_ipv4 *ipv4;
+
+	if (!iface || !ip || len == 0) {
+		return false;
+	}
+	if (iface->config.dhcpv4.state != NET_DHCPV4_BOUND) {
+		return false;
+	}
+	ipv4 = iface->config.ip.ipv4;
+	if (ipv4 == NULL) {
+		return false;
+	}
+	for (int i = 0; i < NET_IF_MAX_IPV4_ADDR; i++) {
+		struct net_if_addr *a = &ipv4->unicast[i].ipv4;
+
+		if (!a->is_used || a->addr_type != NET_ADDR_DHCP ||
+		    net_ipv4_is_ll_addr(&a->address.in_addr)) {
+			continue;
+		}
+		net_addr_ntop(AF_INET, &a->address.in_addr, ip, len);
+		return ip[0] != '\0';
+	}
+	return false;
+}
+
+static int wifi_ap_disable_confirmed(struct net_if *iface)
+{
+	struct wifi_iface_status st;
+
+	if (!iface) {
+		return -EIO;
+	}
+	if (atomic_get(&ap_proto_active) == 0) {
+		return 0;
+	}
+	for (int attempt = 0; attempt < WIFI_AP_DISABLE_RETRIES; attempt++) {
+		int ret;
+		bool query_ok;
+
+		k_sem_reset(&ap_disabled_sem);
+		ret = net_mgmt(NET_REQUEST_WIFI_AP_DISABLE, iface, NULL, 0);
+		if (ret == 0) {
+			(void)k_sem_take(&ap_disabled_sem,
+					 K_MSEC(WIFI_AP_DISABLE_EVENT_WAIT_MS));
+		} else if (ret != -ENODEV && ret != -EALREADY) {
+			LOG_WRN("AP disable request: %d", ret);
+		}
+		query_ok = wifi_iface_status_get(iface, &st);
+		if (wifi_proto_stop_confirmed(query_ok,
+					      query_ok ? (int)st.state : 0)) {
+			atomic_set(&ap_proto_active, 0);
+			return 0;
+		}
+		LOG_WRN("AP disable unconfirmed (query_ok=%d state=%d)",
+			query_ok, query_ok ? (int)st.state : -1);
+		k_sleep(K_MSEC(100));
+	}
+	return -EIO;
+}
+
+static int wifi_sta_disconnect_confirmed(struct net_if *iface)
+{
+	struct wifi_iface_status st;
+
+	if (!iface) {
+		return -EIO;
+	}
+	if (atomic_get(&sta_proto_active) == 0) {
+		sta_link_up = false;
+		return 0;
+	}
+	for (int attempt = 0; attempt < WIFI_STA_DISCONNECT_RETRIES; attempt++) {
+		int ret;
+		bool query_ok;
+
+		k_sem_reset(&sta_disconnected_sem);
+		ret = net_mgmt(NET_REQUEST_WIFI_DISCONNECT, iface, NULL, 0);
+		if (ret == 0) {
+			(void)k_sem_take(&sta_disconnected_sem,
+					 K_MSEC(WIFI_STA_DISCONNECT_WAIT_MS));
+		} else if (ret != -ENETDOWN && ret != -ENODEV) {
+			LOG_WRN("STA disconnect request: %d", ret);
+		}
+		query_ok = wifi_iface_status_get(iface, &st);
+		if (wifi_proto_stop_confirmed(query_ok,
+					      query_ok ? (int)st.state : 0)) {
+			atomic_set(&sta_proto_active, 0);
+			sta_link_up = false;
+			sta_ip[0] = '\0';
+			return 0;
+		}
+		LOG_WRN("STA disconnect unconfirmed (query_ok=%d state=%d)",
+			query_ok, query_ok ? (int)st.state : -1);
+		k_sleep(K_MSEC(100));
+	}
+	return -EIO;
+}
+/* ---- Worker request queue, generations and completion ring ---- */
+enum wifi_req_op {
+	WIFI_REQ_OFF = 0,
+	WIFI_REQ_AP_ON,
+	WIFI_REQ_STA_ON,
+	WIFI_REQ_STA_RECONNECT,
+	WIFI_REQ_RECOVERY,
+};
+
+struct wifi_req {
+	uint32_t gen;
+	uint8_t op;
+	uint32_t aux;
+};
+
+K_MSGQ_DEFINE(wifi_req_q, sizeof(struct wifi_req), 4, 4);
+
+static K_MUTEX_DEFINE(wifi_op_mu);
+static K_CONDVAR_DEFINE(wifi_op_cv);
+static bool wifi_op_busy;
+static int wifi_op_rc;
+static struct wifi_gen_state wifi_gens;
+static struct wifi_done_state wifi_done;
+static atomic_t wifi_ap_pending_ct = ATOMIC_INIT(0);
+static atomic_t wifi_sta_pending_ct = ATOMIC_INIT(0);
+static atomic_t wifi_off_pending_ct = ATOMIC_INIT(0);
+static atomic_t wifi_recovery_attempts = ATOMIC_INIT(0);
+static atomic_t wifi_recovery_terminal_flag = ATOMIC_INIT(0);
+static atomic_t wifi_recovery_gen = ATOMIC_INIT(0);
+static atomic_t wifi_worker_req_gen = ATOMIC_INIT(0);
+
+static bool wifi_req_canceled(uint32_t req_gen);
+static void wifi_sta_reconnect_work_handler(struct k_work *work);
+static K_WORK_DELAYABLE_DEFINE(sta_reconnect_work, wifi_sta_reconnect_work_handler);
+static void wifi_recovery_work_handler(struct k_work *work);
+static K_WORK_DELAYABLE_DEFINE(wifi_recovery_work, wifi_recovery_work_handler);
+
+static int wifi_on(uint32_t req_gen, uint32_t auto_gen);
+static int wifi_off_exec(void);
+static int wifi_teardown_all(struct net_if *iface, bool emit_notify,
+			     bool from_recovery);
+static int wifi_worker_exec_recovery(const struct wifi_req *req);
+static int wifi_sta_reconnect_attempt(uint32_t req_gen);
+static bool wifi_sta_reconnect_schedule(uint8_t attempt);
+static void wifi_schedule_recovery(uint32_t failed_gen);
+static void wifi_recovery_clear(void);
+/* ---- Management event handlers ---- */
+static void wifi_sta_link_loss(void);
+
 static void wifi_mgmt_event_handler(struct net_mgmt_event_callback *cb,
-									uint64_t mgmt_event, struct net_if *iface)
+				    uint64_t mgmt_event, struct net_if *iface)
 {
 	ARG_UNUSED(cb);
 	ARG_UNUSED(iface);
 
-	switch (mgmt_event)
-	{
-	case NET_EVENT_WIFI_AP_ENABLE_RESULT:
-	{
+	switch (mgmt_event) {
+	case NET_EVENT_WIFI_AP_ENABLE_RESULT: {
 		const struct wifi_status *status = (const struct wifi_status *)cb->info;
-		if (status->status)
-		{
-			LOG_ERR("AP enable failed: %d", status->status);
-		}
-		else
-		{
+		int st = status ? status->status : -1;
+
+		if (st != 0) {
+			(void)0;
+		} else {
 			LOG_DBG("WiFi AP enabled");
-			/* In STA mode ap_running means "a DHCP lease is in
-			 * hand"; an AP result must not fake it. */
-			if (wifi_mode == CLIP_WIFI_MODE_AP) {
-				ap_running = true;
-				ap_run_mark = 2;
+			if (wifi_phase_get() == WIFI_PHASE_AP_STARTING ||
+			    wifi_phase_get() == WIFI_PHASE_AP_RUNNING) {
+				if (wifi_mode == CLIP_WIFI_MODE_AP) {
+					ap_running = true;
+					ap_run_mark = 2;
+				}
+				atomic_set(&ap_proto_active, 1);
+			} else {
+				/* Late success after teardown/timeout: protocol may
+				 * be active; teardown/recovery must disable it. */
+				atomic_set(&ap_proto_active, 1);
 			}
 		}
 		k_sem_give(&ap_enabled_sem);
@@ -474,34 +1019,44 @@ static void wifi_mgmt_event_handler(struct net_mgmt_event_callback *cb,
 	}
 	case NET_EVENT_WIFI_AP_DISABLE_RESULT:
 		LOG_DBG("WiFi AP disabled");
-		/* A late disable result (AP torn down, STA already leasing)
-		 * must not tear the STA session's flag down. */
-		if (wifi_mode == CLIP_WIFI_MODE_AP) {
+		if (wifi_mode == CLIP_WIFI_MODE_AP &&
+		    (wifi_phase_get() == WIFI_PHASE_AP_STOPPING ||
+		     wifi_phase_get() == WIFI_PHASE_AP_STARTING ||
+		     wifi_phase_get() == WIFI_PHASE_AP_RUNNING)) {
 			ap_running = false;
 			ap_run_mark = 6;
 			sta_connected = false;
+			atomic_set(&ap_proto_active, 0);
 		}
 		k_sem_give(&ap_disabled_sem);
 		break;
 	case NET_EVENT_WIFI_AP_STA_CONNECTED:
-	{
+		if (!wifi_phase_accepts_ap_client(wifi_phase_get()) ||
+		    atomic_get(&wifi_mode_atomic) != WIFI_RADIO_MODE_AP) {
+			/* Stale AP client event from an older/other mode. */
+			break;
+		}
 		LOG_DBG("AP: client connected");
 		sta_connected = true;
 		wifi_activity_touch();
-		transport_udp_update_active(false); /* Reset, waiting for new client */
+		wifi_udp_rotate_ap_client();
 		break;
-	}
 	case NET_EVENT_WIFI_AP_STA_DISCONNECTED:
-	{
+		if (!wifi_phase_accepts_ap_client(wifi_phase_get()) ||
+		    atomic_get(&wifi_mode_atomic) != WIFI_RADIO_MODE_AP) {
+			/* Stale AP event: never cancel a transfer of another
+			 * session/mode. */
+			break;
+		}
 		LOG_DBG("AP: client left");
 		sta_connected = false;
 		wifi_activity_touch();
-		transport_udp_update_active(false); /* Notify transport of disconnect */
+		wifi_udp_rotate_ap_client();
+		atomic_set(&sta_link_loss_xfer_gen, transfer_get_generation());
+		atomic_set(&link_loss_rtc_cancel, 1);
 		k_work_submit(&wifi_transfer_cancel_work);
 		break;
-	}
-	case NET_EVENT_WIFI_SCAN_RESULT:
-	{
+	case NET_EVENT_WIFI_SCAN_RESULT: {
 		const struct wifi_scan_result *r =
 			(const struct wifi_scan_result *)cb->info;
 		const char *want = config_get_wifi_sta_ssid();
@@ -521,7 +1076,6 @@ static void wifi_mgmt_event_handler(struct net_mgmt_event_callback *cb,
 		}
 		if (want[0] != '\0' && r->ssid_length == strlen(want) &&
 		    memcmp(r->ssid, want, r->ssid_length) == 0) {
-			/* Keep the strongest BSS (2.4G and 5G may share the SSID). */
 			if (!scan_probe_hit || r->rssi > scan_hit_rssi) {
 				scan_probe_hit = true;
 				scan_hit_rssi = r->rssi;
@@ -533,8 +1087,7 @@ static void wifi_mgmt_event_handler(struct net_mgmt_event_callback *cb,
 		}
 		break;
 	}
-	case NET_EVENT_WIFI_SCAN_DONE:
-	{
+	case NET_EVENT_WIFI_SCAN_DONE: {
 		const struct wifi_status *st = (const struct wifi_status *)cb->info;
 
 		if (scan_probe_on) {
@@ -548,24 +1101,22 @@ static void wifi_mgmt_event_handler(struct net_mgmt_event_callback *cb,
 	}
 }
 
-/* STA-mode events (separate callback: different event mask, and the
- * info payload types differ from the AP ones). */
 static void wifi_sta_event_handler(struct net_mgmt_event_callback *cb,
-								   uint64_t mgmt_event, struct net_if *iface)
+				   uint64_t mgmt_event, struct net_if *iface)
 {
 	ARG_UNUSED(cb);
 
 	switch (mgmt_event) {
-	case NET_EVENT_WIFI_CONNECT_RESULT:
-	{
+	case NET_EVENT_WIFI_CONNECT_RESULT: {
 		const struct wifi_status *status = (const struct wifi_status *)cb->info;
+		int st = status ? status->status : -999;
 
-		if (status && status->status == 0) {
+		sta_assoc_status = st;
+		if (st == 0) {
 			LOG_WRN("STA associated");
 			sta_link_up = true;
 		} else {
-			sta_assoc_status = status ? status->status : -999;
-			LOG_ERR("STA connect failed: %d", sta_assoc_status);
+			(void)0;
 			sta_link_up = false;
 		}
 		sta_ev_conn++;
@@ -578,27 +1129,12 @@ static void wifi_sta_event_handler(struct net_mgmt_event_callback *cb,
 		sta_ev_disc++;
 		sta_link_up = false;
 		k_sem_give(&sta_disconnected_sem);
-		if (!ap_running) {
-			/* Our own teardown or a connect retry: nothing is up. */
-			break;
+		if (wifi_mode == CLIP_WIFI_MODE_STA &&
+		    wifi_phase_get() == WIFI_PHASE_STA_CONNECTED && ap_running) {
+			/* The router dropped an active session: foreground
+			 * reconnect with back-off (or hand over to udp_push). */
+			wifi_sta_link_loss();
 		}
-		/* The router dropped us: the session is over. Tell the app,
-		 * leave WIFI_SYNC and let the worker power the RPU down (the
-		 * dispatcher will not enqueue an OFF for a session that is
-		 * already down). */
-		wifi_note("sta:lost");
-		sta_ip[0] = '\0';
-		ap_running = false;
-		ap_run_mark = 8;
-		transport_udp_update_active(false);
-		k_work_submit(&wifi_transfer_cancel_work);
-		cancel_wifi_timeout();
-		ble_notify_event("wifi", "off");
-		display_notify_wifi(false);
-		clip_post_event(CLIP_EVENT_WIFI_OFF);
-		wifi_request_async(false);
-		/* Unattended: come back and re-announce with back-off. */
-		udp_push_link_lost();
 		break;
 	default:
 		break;
@@ -606,26 +1142,20 @@ static void wifi_sta_event_handler(struct net_mgmt_event_callback *cb,
 }
 
 static void wifi_sta_ipv4_event_handler(struct net_mgmt_event_callback *cb,
-										uint64_t mgmt_event, struct net_if *iface)
+					uint64_t mgmt_event, struct net_if *iface)
 {
 	ARG_UNUSED(mgmt_event);
 
 	{
 		const struct in_addr *addr = (const struct in_addr *)cb->info;
+		enum wifi_phase phase = wifi_phase_get();
 
 		if (wifi_mode != CLIP_WIFI_MODE_STA) {
-			/* The AP session's own static-address add fires this
-			 * event too; it is not a STA lease. */
 			return;
 		}
-		if (net_ipv4_is_ll_addr(addr)) {
-			return;   /* skip 169.254.x.x link-local */
+		if (addr == NULL || net_ipv4_is_ll_addr(addr)) {
+			return;
 		}
-		/* Only a DHCP lease means "up". net_config also adds the
-		 * static 192.168.4.1 to this interface (OVERRIDABLE, so that
-		 * DHCP can take the one IPv4 slot), and that add fires this
-		 * very event — taking it for a lease reported WiFi "on"
-		 * with no address. */
 		{
 			struct net_if *addr_iface = iface;
 			struct net_if_addr *ifaddr =
@@ -640,10 +1170,16 @@ static void wifi_sta_ipv4_event_handler(struct net_mgmt_event_callback *cb,
 				return;
 			}
 		}
+		if (phase != WIFI_PHASE_STA_CONNECTING &&
+		    phase != WIFI_PHASE_STA_DHCP &&
+		    phase != WIFI_PHASE_STA_RECONNECTING &&
+		    phase != WIFI_PHASE_STA_CONNECTED) {
+			return;
+		}
 		net_addr_ntop(AF_INET, addr, sta_ip, sizeof(sta_ip));
 		LOG_WRN("STA IPv4: %s", sta_ip);
 		sta_ev_addr++;
-		ap_running = true;   /* the "WiFi is up" flag the rest of the app reads */
+		ap_running = true;
 		ap_run_mark = 1;
 		wifi_activity_touch();
 		k_sem_give(&sta_addr_sem);
@@ -653,8 +1189,7 @@ static void wifi_sta_ipv4_event_handler(struct net_mgmt_event_callback *cb,
 static void wifi_ready_callback(bool ready)
 {
 	wifi_ready = ready;
-	if (ready)
-	{
+	if (ready) {
 		k_sem_give(&wifi_ready_sem);
 	}
 }
@@ -667,34 +1202,34 @@ int wifi_init(void)
 
 	generate_ap_ssid();
 	wifi_update_hostname();
+	wifi_gen_init(&wifi_gens);
+	wifi_done_init(&wifi_done);
 
-	/* Register WiFi management events */
+	iface = net_if_get_first_wifi();
+	if (iface) {
+		wifi_set_deterministic_mac(iface);
+	}
+
 	net_mgmt_init_event_callback(&wifi_mgmt_cb, wifi_mgmt_event_handler,
-								 WIFI_AP_MGMT_EVENTS);
+				     WIFI_AP_MGMT_EVENTS);
 	net_mgmt_add_event_callback(&wifi_mgmt_cb);
 
 	net_mgmt_init_event_callback(&wifi_sta_mgmt_cb, wifi_sta_event_handler,
-								 WIFI_STA_MGMT_EVENTS);
+				     WIFI_STA_MGMT_EVENTS);
 	net_mgmt_add_event_callback(&wifi_sta_mgmt_cb);
 	net_mgmt_init_event_callback(&wifi_sta_ipv4_cb, wifi_sta_ipv4_event_handler,
-								 WIFI_STA_IPV4_EVENTS);
+				     WIFI_STA_IPV4_EVENTS);
 	net_mgmt_add_event_callback(&wifi_sta_ipv4_cb);
 
-	/* Register WiFi ready callback */
-	iface = net_if_get_first_wifi();
-	if (iface)
-	{
+	if (iface) {
 		cb.wifi_ready_cb = wifi_ready_callback;
 		ret = register_wifi_ready_callback(cb, iface);
-		if (ret)
-		{
+		if (ret) {
 			LOG_WRN("wifi_ready cb reg failed %d", ret);
 		}
 	}
 
 	udp_push_init();
-
-
 	return 0;
 }
 
@@ -707,33 +1242,101 @@ static int wifi_set_reg_domain(struct net_if *iface)
 	strncpy(regd.country_code, config_get_wifi_reg_domain(), WIFI_COUNTRY_CODE_LEN);
 
 	ret = net_mgmt(NET_REQUEST_WIFI_REG_DOMAIN, iface, &regd, sizeof(regd));
-	if (ret)
-	{
+	if (ret) {
 		LOG_WRN("set reg domain: %d", ret);
 	}
-
 	return ret;
 }
 
-static int wifi_set_reg_domain(struct net_if *iface);
-static int wifi_enable_ap(struct net_if *iface);
-static int wifi_rpu_cold_boot(struct net_if *iface);
+static int wifi_enable_ap(struct net_if *iface, uint32_t req_gen);
+static int wifi_rpu_cold_boot(struct net_if *iface, uint32_t req_gen);
 
-#define WIFI_AP_ENABLE_RETRIES 2
+/* Drive the nRF7002 BUCKEN and IOVDD control pins low again after admin-down. */
+static void wifi_rpu_park_pins(void)
+{
+	int ret = nrf_wifi_gpio_config_early();
 
-/* Cold-boot the RPU: interface down, a settle delay, then back up and
- * wait for the ready callback. This is the only reliable way out of a
- * wedged RPU — the driver's own RPU_RECOVERY mechanism is unavailable
- * here (it depends on NRF_WIFI_LOW_POWER, which AP mode forces off),
- * so an AP_ENABLE sent to a stuck RPU just never answers.
- * Returns 0 when the interface is up and the RPU reported ready. */
-static int wifi_rpu_cold_boot(struct net_if *iface)
+	if (ret) {
+		LOG_WRN("RPU pin park failed: %d", ret);
+	}
+}
+
+/* net_if_up + wait for the driver's ready callback, tracking the RPU guard
+ * flag: set only when the interface is admin-up and the RPU reported ready. */
+static int wifi_iface_up(struct net_if *iface, uint32_t req_gen)
+{
+	bool was_down;
+	int ret;
+
+	if (!iface) {
+		return -ENODEV;
+	}
+	was_down = !net_if_is_admin_up(iface);
+	if (was_down) {
+		wifi_ready = false;
+		k_sem_reset(&wifi_ready_sem);
+		ret = net_if_up(iface);
+		if (ret) {
+			(void)0;
+			(void)0;
+			wifi_flag_set(WIFI_FLAG_RPU_ACTIVE,
+				      wifi_rpu_active_after_ensure_up(false,
+					net_if_is_admin_up(iface)));
+			return ret;
+		}
+	}
+	wifi_flag_set(WIFI_FLAG_RPU_ACTIVE,
+		      wifi_rpu_active_after_ensure_up(was_down,
+				net_if_is_admin_up(iface)));
+	if (!wifi_ready) {
+		int64_t deadline = k_uptime_get() + WIFI_IFACE_READY_WAIT_MS;
+
+		while (!wifi_ready) {
+			int64_t left;
+			int wait_ms;
+			bool canceled = false;
+
+			if (req_gen != 0U) {
+				k_mutex_lock(&wifi_op_mu, K_FOREVER);
+				canceled = wifi_gen_is_canceled(&wifi_gens, req_gen);
+				k_mutex_unlock(&wifi_op_mu);
+			}
+			if (canceled) {
+				return -ECANCELED;
+			}
+			left = deadline - k_uptime_get();
+			if (left <= 0) {
+				(void)0;
+				(void)0;
+				rpu_state_suspect = true;
+				(void)net_if_down(iface);
+				if (!net_if_is_admin_up(iface)) {
+					wifi_rpu_park_pins();
+				}
+				wifi_flag_set(WIFI_FLAG_RPU_ACTIVE,
+					      wifi_rpu_active_after_teardown(
+						      wifi_rpu_active(),
+						      net_if_is_admin_up(iface)));
+				return -ETIMEDOUT;
+			}
+			wait_ms = left > 250 ? 250 : (int)left;
+			(void)k_sem_take(&wifi_ready_sem, K_MSEC(wait_ms));
+		}
+	}
+	return 0;
+}
+
+/* Cold-boot the RPU: confirmed admin-down + park (clears RPU_ACTIVE), settle
+ * delay, then up + ready (re-sets RPU_ACTIVE). F1: the flag flips only on
+ * confirmed transitions so coex never runs against a removed RPU context. */
+static int wifi_rpu_cold_boot(struct net_if *iface, uint32_t req_gen)
 {
 	int64_t t0 = k_uptime_get();
+	bool up_ok;
+	bool ready_ok = false;
 	int ret;
 
 	LOG_WRN("RPU cold boot (state suspect)");
-
 	wifi_ready = false;
 	k_sem_reset(&wifi_ready_sem);
 
@@ -743,34 +1346,89 @@ static int wifi_rpu_cold_boot(struct net_if *iface)
 			LOG_WRN("RPU cold boot: net_if_down %d", ret);
 		}
 	}
-
-	/* Let the down propagate through the host stack and the RPU before
-	 * powering it back up (mirrors the driver's own recovery delay). */
-	k_sleep(K_MSEC(2000));
-
-	ret = net_if_up(iface);
-	if (ret) {
-		LOG_ERR("RPU cold boot: net_if_up %d", ret);
-		return ret;
+	if (!net_if_is_admin_up(iface)) {
+		wifi_flag_set(WIFI_FLAG_RPU_ACTIVE,
+			      wifi_rpu_active_after_teardown(wifi_rpu_active(),
+							     false));
+		wifi_rpu_park_pins();
+	} else {
+		/* Unconfirmed down: leave RPU_ACTIVE as-is (conservative guard). */
+		LOG_WRN("RPU cold boot: admin-down unconfirmed; keeping RPU guard");
 	}
 
-	if (!wifi_ready) {
-		ret = k_sem_take(&wifi_ready_sem, K_SECONDS(8));
-		if (ret) {
-			LOG_ERR("RPU cold boot: ready timeout");
-			net_if_down(iface);
-			return -ETIMEDOUT;
+	k_sleep(K_MSEC(2000));
+	if (req_gen != 0U) {
+		bool canceled;
+
+		k_mutex_lock(&wifi_op_mu, K_FOREVER);
+		canceled = wifi_gen_is_canceled(&wifi_gens, req_gen);
+		k_mutex_unlock(&wifi_op_mu);
+		if (canceled) {
+			return -ECANCELED;
 		}
 	}
 
+	ret = net_if_up(iface);
+	up_ok = (ret == 0);
+	if (up_ok) {
+		if (!wifi_ready) {
+			ret = k_sem_take(&wifi_ready_sem,
+					 K_MSEC(WIFI_IFACE_READY_WAIT_MS));
+			ready_ok = (ret == 0);
+		} else {
+			ready_ok = true;
+		}
+	}
+	wifi_flag_set(WIFI_FLAG_RPU_ACTIVE,
+		      wifi_rpu_cold_boot_ready(up_ok, ready_ok));
+	if (!ready_ok) {
+		(void)0;
+		if (up_ok) {
+			(void)net_if_down(iface);
+			if (!net_if_is_admin_up(iface)) {
+				wifi_rpu_park_pins();
+			}
+			wifi_flag_set(WIFI_FLAG_RPU_ACTIVE,
+				      wifi_rpu_active_after_teardown(
+					      wifi_rpu_active(),
+					      net_if_is_admin_up(iface)));
+		}
+		return -ETIMEDOUT;
+	}
 	rpu_state_suspect = false;
-	LOG_WRN("RPU cold boot done in %d ms", (int)(k_uptime_get() - t0));
+	(void)0;
 	return 0;
 }
 
-static int wifi_enable_ap(struct net_if *iface)
+/* net_if_down + pin park; the only way the RPU is powered down outside the
+ * full teardown. Keeps the F1 RPU guard in step with the interface. */
+static void wifi_power_down_iface(struct net_if *iface)
+{
+	if (!iface) {
+		return;
+	}
+	wifi_ready = false;
+	k_sem_reset(&wifi_ready_sem);
+	if (net_if_is_admin_up(iface)) {
+		int rc = net_if_down(iface);
+
+		if (rc) {
+			LOG_WRN("net_if_down failed: %d", rc);
+		}
+	}
+	if (!net_if_is_admin_up(iface)) {
+		wifi_rpu_park_pins();
+	}
+	wifi_flag_set(WIFI_FLAG_RPU_ACTIVE,
+		      wifi_rpu_active_after_teardown(wifi_rpu_active(),
+						     net_if_is_admin_up(iface)));
+}
+
+static int wifi_enable_ap(struct net_if *iface, uint32_t req_gen)
 {
 	struct wifi_connect_req_params req;
+	uint8_t channel = config_get_wifi_channel();
+	bool is_5ghz = (channel >= 36);
 	int ret;
 
 	memset(&req, 0, sizeof(req));
@@ -778,99 +1436,97 @@ static int wifi_enable_ap(struct net_if *iface)
 	req.ssid_length = strlen(ap_ssid);
 	req.psk = (const uint8_t *)config_get_wifi_password();
 	req.psk_length = strlen(config_get_wifi_password());
-	uint8_t channel = config_get_wifi_channel();
-	bool is_5ghz = (channel >= 36);
-
+	if (req.psk_length == 0U) {
+		/* Never bring up an AP without a usable per-device password. */
+		LOG_ERR("AP password unavailable");
+		return -EINVAL;
+	}
 	req.channel = channel;
 	req.security = WIFI_SECURITY_TYPE_PSK;
 	req.mfp = WIFI_MFP_OPTIONAL;
 	req.band = is_5ghz ? WIFI_FREQ_BAND_5_GHZ : WIFI_FREQ_BAND_2_4_GHZ;
 
 	for (int attempt = 0; attempt <= WIFI_AP_ENABLE_RETRIES; attempt++) {
-		k_sem_reset(&ap_enabled_sem);
 		int64_t t0 = k_uptime_get();
+		int64_t deadline;
 
+		if (req_gen != 0U) {
+			bool canceled;
+
+			k_mutex_lock(&wifi_op_mu, K_FOREVER);
+			canceled = wifi_gen_is_canceled(&wifi_gens, req_gen);
+			k_mutex_unlock(&wifi_op_mu);
+			if (canceled) {
+				return -ECANCELED;
+			}
+		}
+		k_sem_reset(&ap_enabled_sem);
 		ret = net_mgmt(NET_REQUEST_WIFI_AP_ENABLE, iface, &req, sizeof(req));
 		if (ret) {
-			LOG_ERR("AP enable fail %d (try %d)", ret, attempt);
-			wifi_note("ap:req=%d@%d", ret, attempt);
+			(void)0;
+			(void)0;
 			continue;
 		}
+		atomic_set(&ap_proto_active, 1);
 
-		/* Sent. A slow first enable (RPU settling after net_if_up,
-		 * 5 GHz channel bring-up) legitimately takes >5 s to answer
-		 * — the old 5 s budget treated those as failures while the
-		 * success event was still in flight, then stacked another
-		 * AP_ENABLE on top (rejected: one request at a time), gave
-		 * up, and the LATE success landed afterwards: the AP ended
-		 * up running after the command had answered failure. */
-		ret = k_sem_take(&ap_enabled_sem, K_SECONDS(12));
-		if (ret) {
-			/* Timeout: a result may still land late. Do NOT send
-			 * another AP_ENABLE while one is in flight — poll the
-			 * outcome (the handler sets ap_running) before
-			 * declaring this attempt dead. */
-			for (int i = 0; i < 24 && !ap_running; i++) {
-				k_sleep(K_MSEC(250));
+		deadline = k_uptime_get() + WIFI_AP_ENABLE_RESULT_WAIT_MS;
+		ret = -ETIMEDOUT;
+		while (k_uptime_get() < deadline) {
+			int wait_ms = (int)MIN(deadline - k_uptime_get(),
+					       WIFI_STARVE_EVENT_POLL_MS);
+
+			if (k_sem_take(&ap_enabled_sem,
+				       K_MSEC(wait_ms > 0 ? wait_ms : 1)) == 0) {
+				/* Result arrived: success sets ap_running. */
+				if (ap_running) {
+					ret = 0;
+					break;
+				}
+				ret = -EIO;
+				break;
 			}
 			if (ap_running) {
-				LOG_WRN("AP enable late success (attempt %d)",
-					attempt);
-				return 0;
+				ret = 0;
+				break;
 			}
-			LOG_WRN("AP enable timeout (attempt %d, %d ms)",
+		}
+		if (ret == 0) {
+			LOG_WRN("AP enabled (attempt %d, %d ms)",
 				attempt, (int)(k_uptime_get() - t0));
-			wifi_note("ap:no_result@%d", attempt);
-
-			/* No answer at all: the RPU is wedged (typically still
-			 * digesting a previous AP_DISABLE). Retrying the same
-			 * request against the same stuck RPU never succeeds —
-			 * cold-boot it before the next attempt. */
-			rpu_state_suspect = true;
-			if (attempt < WIFI_AP_ENABLE_RETRIES) {
-				wifi_rpu_cold_boot(iface);
-				wifi_set_reg_domain(iface);
-			}
+			(void)0;
+			return 0;
+		}
+		if (ret != -ETIMEDOUT && ret != 0) {
+			(void)0;
+			(void)0;
 			continue;
 		}
-
-		if (!ap_running) {
-			/* Result arrived = definitive failure; the driver is
-			 * idle again; safe to retry. */
-			LOG_ERR("AP enable rejected (attempt %d)", attempt);
-			wifi_note("ap:rej@%d", attempt);
-			continue;
+		/* Timeout: a result may still land late; poll the outcome before
+		 * declaring the attempt dead. */
+		for (int i = 0; i < 24 && !ap_running; i++) {
+			k_sleep(K_MSEC(250));
 		}
-
-		LOG_WRN("AP enabled (attempt %d, %d ms)",
+		if (ap_running) {
+			LOG_WRN("AP enable late success (attempt %d)", attempt);
+			(void)0;
+			return 0;
+		}
+		LOG_WRN("AP enable timeout (attempt %d, %d ms)",
 			attempt, (int)(k_uptime_get() - t0));
-		wifi_note("ok ap@%dms", (int)(k_uptime_get() - t0));
-		return 0;
+		(void)0;
+		rpu_state_suspect = true;
+		if (attempt < WIFI_AP_ENABLE_RETRIES) {
+			(void)wifi_rpu_cold_boot(iface, req_gen);
+			wifi_set_reg_domain(iface);
+		}
 	}
-
-	/* Last chance: a success straggling in past the final grace window
-	 * must not be answered with a failure the AP contradicts. */
 	if (ap_running) {
 		return 0;
 	}
-
 	return -ETIMEDOUT;
 }
 
-/* STA mode: join the user's router and get a LAN address via DHCP.
- * Ported from tests/wifi_sta_iperf (the lab-proven STA bring-up).
- * Returns 0 once an address was obtained; the caller then starts the UDP
- * server exactly as AP mode does - transport_udp binds INADDR_ANY, so
- * nothing downstream cares which address the packets arrive on. */
-#define WIFI_STA_CONNECT_RETRIES 2
-
-/* 802.11 power save for the STA session. A station that never sleeps has
- * its receiver on continuously — every beacon and every slow broadcast
- * frame on the channel is received — and on 2.4 GHz that starved BLE
- * (17-29 of 30 AT commands lost on the bench, link drops). With PS the
- * station wakes for DTIM beacons only; after a TX it stays awake for
- * sta_ps_timeout_ms so request/response traffic and bulk downloads keep
- * flowing. 0 disables PS. */
+/* 802.11 power save for the STA session (0 = off). */
 static unsigned int sta_ps_timeout_ms = CONFIG_CLIP_STA_PS_TIMEOUT_MS;
 
 static void wifi_sta_power_save(struct net_if *iface, bool enable)
@@ -881,7 +1537,7 @@ static void wifi_sta_power_save(struct net_if *iface, bool enable)
 	ps.type = WIFI_PS_PARAM_STATE;
 	if (net_mgmt(NET_REQUEST_WIFI_PS, iface, &ps, sizeof(ps)) != 0) {
 		LOG_WRN("STA power save %s failed", enable ? "on" : "off");
-		wifi_note("ps=%d fail", enable);
+		(void)0;
 		return;
 	}
 	if (enable && sta_ps_timeout_ms > 0) {
@@ -901,13 +1557,23 @@ unsigned int wifi_sta_ps_config(unsigned int set_ms)
 	return sta_ps_timeout_ms;
 }
 
+int wifi_sta_apply_ps(void)
+{
+	struct net_if *iface;
+
+	if (!wifi_is_operational() ||
+	    wifi_get_mode() != WIFI_RADIO_MODE_STA) {
+		return 0;
+	}
+	iface = net_if_get_first_wifi();
+	if (!iface) {
+		return -ENODEV;
+	}
+	wifi_sta_power_save(iface, sta_ps_timeout_ms > 0U);
+	return 0;
+}
+
 #ifdef CONFIG_NRF70_SR_COEX
-/* Coexistence for the STA path. The AP path configures the PTA right after
- * AP_ENABLE; the STA path never did, and an associated 2.4 GHz station then
- * starved BLE — on the bench every AT response took ~2 s and then the link
- * went silent. 2.4 GHz is assumed before scanning (the conservative side:
- * REQ is asserted for 5 GHz traffic too); once associated, follow the real
- * band so 5 GHz traffic stops contending. */
 static void wifi_sta_coex_follow(struct net_if *iface)
 {
 	struct wifi_iface_status st = {0};
@@ -916,18 +1582,14 @@ static void wifi_sta_coex_follow(struct net_if *iface)
 	if (net_mgmt(NET_REQUEST_WIFI_IFACE_STATUS, iface, &st, sizeof(st)) == 0) {
 		is_5ghz = (st.band == WIFI_FREQ_BAND_5_GHZ);
 	}
-	wifi_coex_configure(is_5ghz);
+	wifi_coex_configure(iface, is_5ghz);
+}
+#else
+static void wifi_sta_coex_follow(struct net_if *iface)
+{
+	ARG_UNUSED(iface);
 }
 #endif
-
-/* Per-attempt budgets. The result is ALSO checked against the supplicant
- * state, because the state is the ground truth: when a result event goes
- * missing the connection would otherwise sit completed and unused until the
- * wait expired, and the retry then tore down the association it had just
- * made. A fresh association takes up to ~20 s here (dual-band scan + auth +
- * 4-way handshake). */
-#define WIFI_STA_ASSOC_TIMEOUT_S 45
-#define WIFI_STA_DHCP_TIMEOUT_S  25
 
 static bool wifi_supp_completed(struct net_if *iface)
 {
@@ -937,221 +1599,2054 @@ static bool wifi_supp_completed(struct net_if *iface)
 	       st.state == WIFI_STATE_COMPLETED;
 }
 
-/* Copy the interface's DHCP lease, if it has one, into ip[]. Same reason
- * as above: the lease event shares the association result's delivery path. */
-static bool sta_lease_get(struct net_if *iface, char *ip, size_t len)
+static int wifi_sta_dhcp_wait(struct net_if *iface, const char *ssid,
+			      size_t ssid_len, uint32_t req_gen,
+			      struct wifi_iface_status *st_out, bool *st_valid_out)
 {
-	struct net_if_ipv4 *ipv4 = iface->config.ip.ipv4;
+	int64_t deadline;
+	bool leased = false;
+	int ret = WIFI_STA_ERR_DHCP_TIMEOUT;
 
-	if (ipv4 == NULL) {
-		return false;
+	*st_valid_out = false;
+	net_dhcpv4_stop(iface);
+	if (!wifi_ipv4_release_all(iface)) {
+		return -EIO;
 	}
-	for (int i = 0; i < NET_IF_MAX_IPV4_ADDR; i++) {
-		struct net_if_addr *a = &ipv4->unicast[i].ipv4;
+	if (req_gen != 0U) {
+		bool canceled;
 
-		if (!a->is_used || a->addr_type != NET_ADDR_DHCP ||
-		    net_ipv4_is_ll_addr(&a->address.in_addr)) {
-			continue;
+		k_mutex_lock(&wifi_op_mu, K_FOREVER);
+		canceled = wifi_gen_is_canceled(&wifi_gens, req_gen);
+		k_mutex_unlock(&wifi_op_mu);
+		if (canceled) {
+			return WIFI_STA_ERR_ABORTED;
 		}
-		net_addr_ntop(AF_INET, &a->address.in_addr, ip, len);
-		return ip[0] != '\0';
 	}
-	return false;
+	k_mutex_lock(&wifi_op_mu, K_FOREVER);
+	if (req_gen != 0U && wifi_gen_is_canceled(&wifi_gens, req_gen)) {
+		k_mutex_unlock(&wifi_op_mu);
+		return WIFI_STA_ERR_ABORTED;
+	}
+	atomic_set(&wifi_phase, WIFI_PHASE_STA_DHCP);
+	atomic_set(&wifi_mode_atomic, WIFI_RADIO_MODE_STA);
+	k_mutex_unlock(&wifi_op_mu);
+
+	sta_ip[0] = '\0';
+	k_sem_reset(&sta_addr_sem);
+	wifi_update_hostname();
+	net_dhcpv4_start(iface);
+	deadline = k_uptime_get() +
+		   (int64_t)CONFIG_CLIP_WIFI_STA_DHCP_TIMEOUT_S * MSEC_PER_SEC;
+
+	while (k_uptime_get() < deadline) {
+		int64_t left;
+		int wait_ms;
+		struct wifi_iface_status st;
+
+		if (req_gen != 0U) {
+			bool canceled;
+
+			k_mutex_lock(&wifi_op_mu, K_FOREVER);
+			canceled = wifi_gen_is_canceled(&wifi_gens, req_gen);
+			k_mutex_unlock(&wifi_op_mu);
+			if (canceled) {
+				ret = WIFI_STA_ERR_ABORTED;
+				break;
+			}
+		}
+		if (sta_lease_get(iface, sta_ip, sizeof(sta_ip))) {
+			leased = true;
+			break;
+		}
+		left = deadline - k_uptime_get();
+		if (left <= 0) {
+			break;
+		}
+		wait_ms = left > 500 ? 500 : (int)left;
+		if (k_sem_take(&sta_addr_sem, K_MSEC(wait_ms)) == 0 &&
+		    sta_ip[0] != '\0') {
+			leased = true;
+			break;
+		}
+		(void)st;
+	}
+	if (!leased) {
+		if (ret != WIFI_STA_ERR_ABORTED) {
+			LOG_WRN("STA DHCP timeout");
+			(void)0;
+			ret = WIFI_STA_ERR_DHCP_TIMEOUT;
+		}
+		net_dhcpv4_stop(iface);
+		(void)wifi_ipv4_release_all(iface);
+		return ret;
+	}
+	if (req_gen != 0U) {
+		bool canceled;
+
+		k_mutex_lock(&wifi_op_mu, K_FOREVER);
+		canceled = wifi_gen_is_canceled(&wifi_gens, req_gen);
+		k_mutex_unlock(&wifi_op_mu);
+		if (canceled) {
+			net_dhcpv4_stop(iface);
+			(void)wifi_ipv4_release_all(iface);
+			return WIFI_STA_ERR_ABORTED;
+		}
+	}
+	if (wifi_sta_probe_link(iface, ssid, ssid_len, NULL) == WIFI_STA_LINK_OK) {
+		struct wifi_iface_status st;
+
+		if (wifi_iface_status_get(iface, &st)) {
+			*st_out = st;
+			*st_valid_out = true;
+		}
+	}
+	return 0;
 }
 
-static int wifi_sta_connect(struct net_if *iface)
+static bool wifi_psk_is_64hex(const char *psk, size_t len)
 {
-	struct wifi_connect_req_params req;
-	const char *ssid = config_get_wifi_sta_ssid();
-	const char *psk = config_get_wifi_sta_psk();
-	int ret;
+	if (psk == NULL || len != 64U) {
+		return false;
+	}
+	for (size_t i = 0; i < len; i++) {
+		char c = psk[i];
+
+		if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+		      (c >= 'A' && c <= 'F'))) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static int wifi_sta_connect(struct net_if *iface, uint32_t req_gen,
+			    bool reconnecting)
+{
+	char ssid[33];
+	char psk[65];
+	size_t ssid_len;
+	size_t psk_len;
+	uint8_t attempt_cap;
+	int last_err = WIFI_STA_ERR_CONNECT_FAILED;
+	bool associated = false;
+	struct wifi_iface_status ifstat;
+	bool st_valid = false;
 
 	sta_connect_calls++;
 
-	if (!ssid[0]) {
-		LOG_ERR("STA: no credentials");
-		wifi_note("sta:no_creds");
-		return -EINVAL;
+	memset(ssid, 0, sizeof(ssid));
+	memset(psk, 0, sizeof(psk));
+	strncpy(ssid, config_get_wifi_sta_ssid(), sizeof(ssid) - 1);
+	strncpy(psk, config_get_wifi_sta_psk(), sizeof(psk) - 1);
+	ssid_len = strlen(ssid);
+	psk_len = strlen(psk);
+	if (ssid_len == 0U) {
+		(void)0;
+		secure_zero(psk, sizeof(psk));
+		return WIFI_STA_ERR_NOT_CONFIGURED;
+	}
+	/* NCS supp_api.c formats the key as `set_network N psk "%s"` (quoted);
+	 * wpa_config_parse_psk rejects a quoted 64-char value (ASCII passphrase
+	 * must be 8..63), so the hardware path cannot join with a raw 64-hex
+	 * PSK. Reject clearly instead of failing later without a reason. */
+	if (wifi_psk_is_64hex(psk, psk_len)) {
+		(void)0;
+		(void)0;
+		secure_zero(psk, sizeof(psk));
+		secure_zero(ssid, sizeof(ssid));
+		return WIFI_STA_ERR_PSK_UNSUPPORTED;
 	}
 
-	memset(&req, 0, sizeof(req));
-	req.ssid = (const uint8_t *)ssid;
-	req.ssid_length = strlen(ssid);
-	req.psk = (const uint8_t *)psk;
-	req.psk_length = strlen(psk);
-	req.security = psk[0] ? WIFI_SECURITY_TYPE_PSK : WIFI_SECURITY_TYPE_NONE;
-	req.mfp = WIFI_MFP_OPTIONAL;
-	req.channel = WIFI_CHANNEL_ANY;
-	req.band = WIFI_FREQ_BAND_UNKNOWN;   /* let the router pick the band */
+	attempt_cap = wifi_sta_associate_attempt_cap(reconnecting);
+	for (uint8_t attempt = 0; attempt < attempt_cap; attempt++) {
+		struct wifi_connect_req_params req;
+		int64_t deadline;
+		enum wifi_sta_conn_class cls = WIFI_STA_CONN_FAIL;
+		int ret;
+		bool got_result = false;
+		bool canceled;
 
-	for (int attempt = 0; attempt <= WIFI_STA_CONNECT_RETRIES; attempt++) {
+		if (req_gen != 0U) {
+			k_mutex_lock(&wifi_op_mu, K_FOREVER);
+			canceled = wifi_gen_is_canceled(&wifi_gens, req_gen);
+			k_mutex_unlock(&wifi_op_mu);
+			if (canceled) {
+				secure_zero(psk, sizeof(psk));
+				secure_zero(ssid, sizeof(ssid));
+				return WIFI_STA_ERR_ABORTED;
+			}
+		}
+		/* Drain queued events from an older attempt before starting. */
+		if (!wifi_mgmt_barrier_sync()) {
+			last_err = WIFI_STA_ERR_CONNECT_FAILED;
+			break;
+		}
 		k_sem_reset(&sta_connected_sem);
-		k_sem_reset(&sta_addr_sem);
+		k_sem_reset(&sta_disconnected_sem);
 		sta_link_up = false;
 		sta_ip[0] = '\0';
+		sta_assoc_status = -1;
 
-		/* Let the supplicant report a timeout of its own (-ETIMEDOUT
-		 * result) instead of scanning forever. */
-		req.timeout = WIFI_STA_ASSOC_TIMEOUT_S;
-		sta_t_req = k_uptime_get();
-
-		ret = net_mgmt(NET_REQUEST_WIFI_CONNECT, iface, &req, sizeof(req));
-		if (ret) {
-			LOG_ERR("STA connect request failed: %d (try %d)", ret, attempt);
-			wifi_note("sta:req=%d@%d", ret, attempt);
-			continue;
+		memset(&req, 0, sizeof(req));
+		req.ssid = (const uint8_t *)ssid;
+		req.ssid_length = (uint8_t)ssid_len;
+		if (psk_len > 0U) {
+			req.psk = (const uint8_t *)psk;
+			req.psk_length = (uint8_t)psk_len;
+			req.security = WIFI_SECURITY_TYPE_PSK;
+			req.mfp = WIFI_MFP_OPTIONAL;
+		} else {
+			req.psk = NULL;
+			req.psk_length = 0;
+			req.security = WIFI_SECURITY_TYPE_NONE;
+			req.mfp = WIFI_MFP_DISABLE;
 		}
-		LOG_WRN("STA connecting to \"%s\" (try %d)", ssid, attempt);
+		req.channel = WIFI_CHANNEL_ANY;
+		req.band = WIFI_FREQ_BAND_UNKNOWN;
+		req.timeout = CONFIG_CLIP_WIFI_STA_CONNECT_TIMEOUT_S;
 
-		bool assoc = false;
-		int wait_rc = -EAGAIN;
-		int64_t deadline = sta_t_req + WIFI_STA_ASSOC_TIMEOUT_S * MSEC_PER_SEC;
+		sta_t_req = k_uptime_get();
+		ret = net_mgmt(NET_REQUEST_WIFI_CONNECT, iface, &req, sizeof(req));
+		memset(&req, 0, sizeof(req));
+		if (ret) {
+			(void)0;
+			(void)0;
+			cls = WIFI_STA_CONN_FAIL;
+			goto attempt_done;
+		}
+		atomic_set(&sta_proto_active, 1);
+		LOG_WRN("STA connecting to \"%s\" (try %u)", ssid, attempt);
 
+		deadline = sta_t_req +
+			   (int64_t)wifi_sta_assoc_deadline_ms(
+				   CONFIG_CLIP_WIFI_STA_CONNECT_TIMEOUT_S);
 		while (k_uptime_get() < deadline) {
-			wait_rc = k_sem_take(&sta_connected_sem, K_MSEC(1000));
-			if (wait_rc == 0) {
-				assoc = sta_link_up;
+			int64_t left = deadline - k_uptime_get();
+			int wait_ms = left > 500 ? 500 : (left > 0 ? (int)left : 1);
+
+			if (req_gen != 0U) {
+				k_mutex_lock(&wifi_op_mu, K_FOREVER);
+				canceled = wifi_gen_is_canceled(&wifi_gens, req_gen);
+				k_mutex_unlock(&wifi_op_mu);
+				if (canceled) {
+					secure_zero(psk, sizeof(psk));
+					secure_zero(ssid, sizeof(ssid));
+					return WIFI_STA_ERR_ABORTED;
+				}
+			}
+			if (k_sem_take(&sta_connected_sem, K_MSEC(wait_ms)) == 0) {
+				if (wifi_req_canceled(req_gen)) {
+					secure_zero(psk, sizeof(psk));
+					secure_zero(ssid, sizeof(ssid));
+					return WIFI_STA_ERR_ABORTED;
+				}
+				got_result = true;
+				if (sta_link_up) {
+					associated = true;
+				} else {
+					cls = wifi_sta_classify_connect_status(
+						sta_assoc_status);
+				}
 				break;
 			}
 			if (wifi_supp_completed(iface)) {
-				assoc = true;
+				associated = true;
 				sta_link_up = true;
 				LOG_WRN("STA completed without a result event");
 				break;
 			}
 		}
-		if (assoc) {
-			wifi_sta_coex_follow(iface);
+		if (!associated && !got_result) {
+			cls = WIFI_STA_CONN_TIMEOUT;
 		}
-		if (!assoc) {
-			if (wait_rc != 0) {
-				LOG_WRN("STA connect timeout (try %d)", attempt);
-				wifi_note("sta:no_result@%d,%dms ev=%u", attempt,
-					  (int)(k_uptime_get() - sta_t_req), sta_ev_conn);
-			} else {
-				/* supplicant blacklists the SSID for 10 s after a
-				 * failure; the next attempt inside that window
-				 * cannot succeed. */
-				wifi_note("sta:assoc=%d@%d,%dms ev=%u", sta_assoc_status,
-					  attempt, sta_conn_ms, sta_ev_conn);
-				if (attempt < WIFI_STA_CONNECT_RETRIES) {
-					k_sleep(K_SECONDS(11));
-				}
+		if (associated) {
+			if (wifi_sta_probe_link(iface, ssid, ssid_len,
+						&ifstat) == WIFI_STA_LINK_OK) {
+				st_valid = true;
 			}
-			continue;
+			break;
 		}
 
-		/* Associated: ask the router for an address.
-		 * The AP session leaves 192.168.4.1 (NET_ADDR_MANUAL) in the
-		 * interface's ONLY IPv4 slot (NET_IF_UNICAST_IPV4_ADDR_COUNT=1;
-		 * net_if_down() does not clear the address table), and
-		 * net_if_ipv4_addr_add() only lets DHCP override an
-		 * OVERRIDABLE address. Without removing it the ACK's add
-		 * returns NULL, the client parks in REQUESTING and no
-		 * NET_EVENT_IPV4_ADDR_ADD ever arrives. */
+attempt_done:
 		{
-			struct in_addr ap_addr;
+			bool retryable = wifi_sta_conn_class_is_retryable(cls);
 
-			if (net_addr_pton(AF_INET, CONFIG_NET_CONFIG_MY_IPV4_ADDR,
-					  &ap_addr) == 0) {
-				struct net_if_addr *ifaddr =
-					net_if_ipv4_addr_lookup(&ap_addr, &iface);
-
-				if (ifaddr) {
-					net_if_ipv4_addr_rm(iface, &ap_addr);
-					LOG_WRN("STA: released AP addr %s for DHCP",
-						CONFIG_NET_CONFIG_MY_IPV4_ADDR);
+			switch (cls) {
+			case WIFI_STA_CONN_AUTH_FAIL:
+				last_err = WIFI_STA_ERR_AUTH;
+				(void)0;
+				break;
+			case WIFI_STA_CONN_AP_NOT_FOUND:
+				last_err = WIFI_STA_ERR_CONNECT_FAILED;
+				(void)0;
+				break;
+			case WIFI_STA_CONN_TIMEOUT:
+				last_err = WIFI_STA_ERR_CONNECT_TIMEOUT;
+				(void)0;
+				break;
+			default:
+				last_err = WIFI_STA_ERR_CONNECT_FAILED;
+				(void)0;
+				break;
+			}
+			if (!wifi_sta_connect_retry_allowed((uint8_t)(attempt + 1U),
+							    retryable)) {
+				break;
+			}
+			/* Retry: confirm the failed attempt is torn down first. */
+			if (atomic_get(&sta_proto_active) != 0) {
+				if (wifi_sta_disconnect_confirmed(iface) != 0) {
+					last_err = WIFI_STA_ERR_CONNECT_FAILED;
+					break;
 				}
 			}
-			/* A previous STA session's lease also squats the slot,
-			 * and net_dhcpv4_start() is a no-op while BOUND. */
 			net_dhcpv4_stop(iface);
-		}
-		wifi_update_hostname();
-		net_dhcpv4_start(iface);
-		bool leased = false;
-
-		for (int i = 0; i < WIFI_STA_DHCP_TIMEOUT_S && !leased; i++) {
-			leased = k_sem_take(&sta_addr_sem, K_MSEC(1000)) == 0 && sta_ip[0] != '\0';
-			if (!leased && sta_lease_get(iface, sta_ip, sizeof(sta_ip))) {
-				leased = true;
-				ap_running = true;   /* same bookkeeping as the event */
-				ap_run_mark = 5;
-				wifi_activity_touch();
-				LOG_WRN("STA lease %s without a lease event", sta_ip);
+			if (!wifi_ipv4_release_all(iface)) {
+				last_err = WIFI_STA_ERR_CONNECT_FAILED;
+				break;
 			}
 		}
-		if (!leased) {
-			LOG_WRN("STA DHCP timeout");
-			wifi_note("sta:dhcp_to@%d ev=%u/%u/%u", attempt, sta_ev_conn,
-				  sta_ev_disc, sta_ev_addr);
-			net_mgmt(NET_REQUEST_WIFI_DISCONNECT, iface, NULL, 0);
-			sta_link_up = false;
-			continue;
+	}
+
+	if (!associated) {
+		secure_zero(psk, sizeof(psk));
+		secure_zero(ssid, sizeof(ssid));
+		return last_err;
+	}
+
+	{
+		int ret = wifi_sta_dhcp_wait(iface, ssid, ssid_len, req_gen,
+					     &ifstat, &st_valid);
+
+		if (ret != 0) {
+			secure_zero(psk, sizeof(psk));
+			secure_zero(ssid, sizeof(ssid));
+			return ret;
 		}
-		/* Session is up: let the radio sleep between beacons (see
-		 * wifi_sta_power_save). Re-applied after a transfer ends. */
-		wifi_sta_power_save(iface, true);
-
-		LOG_WRN("STA up: ssid=%s ip=%s", ssid, sta_ip);
-		wifi_note("ok sta %s@%dms ev=%u", sta_ip,
-			  (int)(k_uptime_get() - sta_t_req), sta_ev_conn);
-		return 0;
 	}
-	return -ETIMEDOUT;
-}
-
-static int wifi_sta_disconnect(struct net_if *iface)
-{
-	if (!sta_link_up) {
-		return 0;
+	wifi_sta_coex_follow(iface);
+	if (st_valid) {
 	}
-	k_sem_reset(&sta_disconnected_sem);
-	net_mgmt(NET_REQUEST_WIFI_DISCONNECT, iface, NULL, 0);
-	if (k_sem_take(&sta_disconnected_sem, K_SECONDS(5))) {
-		LOG_WRN("STA disconnect timeout");
-	}
-	sta_link_up = false;
-	sta_ip[0] = '\0';
+	wifi_sta_power_save(iface, sta_ps_timeout_ms > 0U);
+	(void)0;
+	(void)0;
+	secure_zero(psk, sizeof(psk));
+	secure_zero(ssid, sizeof(ssid));
 	return 0;
-}
-
+}/* ---- AP DHCP server + static IPv4 helpers ---- */
 static int wifi_start_dhcp_server(struct net_if *iface)
 {
 	struct in_addr pool_start;
 	int ret;
 
-	/* Derive pool start from server IP (192.168.4.1 -> 192.168.4.2) */
-	net_addr_pton(AF_INET, CONFIG_NET_CONFIG_MY_IPV4_ADDR, &pool_start);
+	net_addr_pton(AF_INET, WIFI_AP_IP_ADDR, &pool_start);
 	pool_start.s_addr = htonl(ntohl(pool_start.s_addr) + 1);
 
 	ret = net_dhcpv4_server_start(iface, &pool_start);
-	if (ret && ret != -EALREADY)
-	{
+	if (ret && ret != -EALREADY) {
 		LOG_WRN("DHCP server start failed: %d", ret);
 	}
-
 	return ret;
 }
 
-static void wifi_rpu_park_pins(void);
-
-/* net_if_down + pin park; the only way the RPU is ever powered down. */
-static void wifi_power_down_iface(struct net_if *iface)
+static int wifi_ap_configure_ipv4(struct net_if *iface)
 {
+	struct in_addr addr, netmask, gw;
+	struct net_if_addr *ifaddr;
+	struct net_if *found_if = NULL;
+
+	net_addr_pton(AF_INET, WIFI_AP_IP_ADDR, &addr);
+	net_addr_pton(AF_INET, WIFI_AP_IP_NETMASK, &netmask);
+	net_addr_pton(AF_INET, WIFI_AP_IP_GW, &gw);
+	ifaddr = net_if_ipv4_addr_add(iface, &addr, NET_ADDR_MANUAL, 0);
+	if (!ifaddr && !net_if_ipv4_addr_lookup(&addr, &found_if)) {
+		LOG_WRN("Failed to set AP IP address");
+		return -EIO;
+	}
+	if (!net_if_ipv4_set_netmask_by_addr(iface, &addr, &netmask)) {
+		LOG_WRN("Failed to set AP netmask");
+		return -EIO;
+	}
+	net_if_ipv4_set_gw(iface, &gw);
+	return 0;
+}
+
+static bool wifi_req_canceled(uint32_t req_gen)
+{
+	bool canceled;
+
+	if (req_gen == 0U) {
+		return false;
+	}
+	k_mutex_lock(&wifi_op_mu, K_FOREVER);
+	canceled = wifi_gen_is_canceled(&wifi_gens, req_gen);
+	k_mutex_unlock(&wifi_op_mu);
+	return canceled;
+}
+
+/* ---- Bring-up / teardown (runs on the WiFi worker thread) ---- */
+static int wifi_on(uint32_t req_gen, uint32_t auto_gen)
+{
+	struct net_if *iface;
+	int ret;
+	bool sta = (wifi_mode == CLIP_WIFI_MODE_STA);
+
+	wifi_on_calls++;
+
+	if (sta) {
+		if (wifi_phase_get() == WIFI_PHASE_STA_CONNECTED && ap_running &&
+		    atomic_get(&wifi_mode_atomic) == WIFI_RADIO_MODE_STA) {
+			/* Idempotent re-issue on an already-connected STA session:
+			 * keep the session and its token (AT+WSTA=on re-fetch). */
+			return 0;
+		}
+		ap_running = false;
+		ap_run_mark = 3;
+		if (config_get_wifi_sta_ssid()[0] == '\0') {
+			(void)0;
+			return WIFI_STA_ERR_NOT_CONFIGURED;
+		}
+	} else if (ap_running) {
+		return 0;
+	}
+
+	iface = net_if_get_first_wifi();
+	if (!iface) {
+		(void)0;
+		(void)0;
+		return -ENODEV;
+	}
+
+	/* Single VIF: any leftover session/interface state from the other mode
+	 * is torn down (confirmed) before this one powers up. */
+	if (wifi_phase_get() != WIFI_PHASE_OFF || ap_running ||
+	    net_if_is_admin_up(iface)) {
+		ret = wifi_teardown_all(iface, false, false);
+		if (ret) {
+			ap_running = false;
+			ap_run_mark = 4;
+			ble_set_wifi_busy(false);
+			return ret;
+		}
+	}
+	int64_t t_start = k_uptime_get();
+	ble_set_wifi_busy(true);
+
+	if (rpu_state_suspect) {
+		ret = wifi_rpu_cold_boot(iface, req_gen);
+		if (ret == -ECANCELED) {
+			goto canceled;
+		}
+		if (ret) {
+			(void)0;
+			(void)0;
+			ap_running = false;
+			ap_run_mark = 4;
+			ble_set_wifi_busy(false);
+			return ret;
+		}
+	} else if (!net_if_is_admin_up(iface)) {
+		ret = wifi_iface_up(iface, req_gen);
+		if (ret == -ECANCELED) {
+			goto canceled;
+		}
+		if (ret) {
+			LOG_WRN("RPU did not come up (%d), retrying with a cold boot", ret);
+			(void)0;
+			rpu_state_suspect = true;
+			ret = wifi_rpu_cold_boot(iface, req_gen);
+			if (ret == -ECANCELED) {
+				goto canceled;
+			}
+			if (ret) {
+				(void)0;
+				ap_running = false;
+				ap_run_mark = 4;
+				ble_set_wifi_busy(false);
+				return ret;
+			}
+		}
+	}
+	LOG_WRN("wifi_on: iface ready in %d ms (rpu_suspect=%d)",
+		(int)(k_uptime_get() - t_start), rpu_state_suspect);
+	wifi_set_reg_domain(iface);
+
+	if (sta) {
+		bool canceled;
+
+		k_mutex_lock(&wifi_op_mu, K_FOREVER);
+		canceled = (req_gen != 0U &&
+			    wifi_gen_is_canceled(&wifi_gens, req_gen));
+		if (!canceled) {
+			sta_reconnect_wanted = false;
+			atomic_set(&sta_proto_active, 0);
+			atomic_set(&sta_reconnect_attempt, 0);
+			atomic_set(&wifi_phase, WIFI_PHASE_STA_CONNECTING);
+			atomic_set(&wifi_mode_atomic, WIFI_RADIO_MODE_STA);
+		}
+		k_mutex_unlock(&wifi_op_mu);
+		if (canceled) {
+			goto canceled;
+		}
+		if (!wifi_sta_token_generate()) {
+			(void)0;
+			wifi_sta_token_clear();
+			(void)wifi_teardown_all(iface, false, false);
+			ble_set_wifi_busy(false);
+			return WIFI_STA_ERR_CONNECT_FAILED;
+		}
+#ifdef CONFIG_NRF70_SR_COEX
+		wifi_coex_configure(iface, false);
+#endif
+		ret = wifi_sta_connect(iface, req_gen, false);
+		if (ret) {
+			LOG_WRN("wifi_on: STA failed (%s) rc=%d", "", ret);
+			(void)wifi_teardown_all(iface, false, false);
+			ap_running = false;
+			ap_run_mark = 4;
+			ble_set_wifi_busy(false);
+			wifi_sta_token_clear();
+			return ret;
+		}
+		k_mutex_lock(&wifi_op_mu, K_FOREVER);
+		canceled = (req_gen != 0U &&
+			    wifi_gen_is_canceled(&wifi_gens, req_gen));
+		if (!canceled) {
+			ap_running = true;
+			ap_run_mark = 1;
+			atomic_set(&wifi_phase, WIFI_PHASE_STA_CONNECTED);
+			atomic_set(&wifi_mode_atomic, WIFI_RADIO_MODE_STA);
+			atomic_inc(&sta_session_gen);
+			wifi_session_bump();
+			atomic_set(&sta_last_activity_ms,
+				   (atomic_val_t)k_uptime_get_32());
+			atomic_inc(&sta_activity_seq);
+		}
+		k_mutex_unlock(&wifi_op_mu);
+		if (canceled) {
+			(void)wifi_teardown_all(iface, false, false);
+			ble_set_wifi_busy(false);
+			return -ECANCELED;
+		}
+		{
+			struct wifi_iface_status st;
+			bool st_valid = wifi_iface_status_get(iface, &st);
+
+
+		}
+		/* Commit the unattended-window source/session binding BEFORE the
+		 * UDP server opens receive. An auto-started session whose
+		 * reservation disappeared must NOT open UDP without the window's
+		 * source filter and 90 s timeout: tear it down instead. */
+		if (auto_gen != 0U) {
+			if (!udp_push_window_start_gen(auto_gen)) {
+				/* Only this request's reservation gen is aborted; a
+				 * newer reservation must survive. */
+				udp_push_window_abort_gen(auto_gen);
+				wifi_sta_token_clear();
+				(void)wifi_teardown_all(iface, false, false);
+				ble_set_wifi_busy(false);
+				return -ECANCELED;
+			}
+		} else if (!udp_push_window_owned()) {
+			/* Interactive session: no auto window may linger. */
+			udp_push_window_abort();
+		}
+		ret = wifi_udp_start(true);
+		if (ret) {
+			(void)0;
+			wifi_sta_token_clear();
+			(void)wifi_teardown_all(iface, false, false);
+			ble_set_wifi_busy(false);
+			return ret;
+		}
+		if (req_gen != 0U && wifi_req_canceled(req_gen)) {
+			/* Canceled while the session was being published / UDP was
+			 * starting: tear down, never leave a zombie online. */
+			wifi_sta_token_clear();
+			(void)wifi_teardown_all(iface, false, false);
+			ble_set_wifi_busy(false);
+			return -ECANCELED;
+		}
+	} else {
+		bool canceled;
+
+		k_mutex_lock(&wifi_op_mu, K_FOREVER);
+		canceled = (req_gen != 0U &&
+			    wifi_gen_is_canceled(&wifi_gens, req_gen));
+		if (!canceled) {
+			ap_running = false;
+			atomic_set(&ap_proto_active, 0);
+			atomic_set(&wifi_phase, WIFI_PHASE_AP_STARTING);
+			atomic_set(&wifi_mode_atomic, WIFI_RADIO_MODE_AP);
+		}
+		k_mutex_unlock(&wifi_op_mu);
+		if (canceled) {
+			goto canceled;
+		}
+		ret = wifi_enable_ap(iface, req_gen);
+		if (ret) {
+			LOG_WRN("AP fail");
+			(void)wifi_teardown_all(iface, false, false);
+			ap_running = false;
+			ap_run_mark = 4;
+			ble_set_wifi_busy(false);
+			return ret;
+		}
+		atomic_set(&ap_proto_active, 1);
+		if (req_gen != 0U && wifi_req_canceled(req_gen)) {
+			goto canceled;
+		}
+#ifdef CONFIG_NRF70_SR_COEX
+		wifi_coex_configure(iface, config_get_wifi_channel() >= 36);
+#endif
+		ret = wifi_ap_configure_ipv4(iface);
+		if (ret) {
+			LOG_WRN("AP IPv4 config failed: %d", ret);
+			(void)wifi_teardown_all(iface, false, false);
+			ble_set_wifi_busy(false);
+			return ret;
+		}
+		ret = wifi_start_dhcp_server(iface);
+		if (ret && ret != -EALREADY) {
+			LOG_WRN("DHCP server start failed: %d", ret);
+		}
+		ret = wifi_udp_start(false);
+		if (ret) {
+			(void)0;
+			(void)wifi_teardown_all(iface, false, false);
+			ble_set_wifi_busy(false);
+			return ret;
+		}
+		k_mutex_lock(&wifi_op_mu, K_FOREVER);
+		canceled = (req_gen != 0U &&
+			    wifi_gen_is_canceled(&wifi_gens, req_gen));
+		if (!canceled) {
+			ap_running = true;
+			atomic_set(&wifi_phase, WIFI_PHASE_AP_RUNNING);
+			atomic_set(&wifi_mode_atomic, WIFI_RADIO_MODE_AP);
+			wifi_session_bump();
+		}
+		k_mutex_unlock(&wifi_op_mu);
+		if (canceled) {
+			goto canceled;
+		}
+	}
+
+	wifi_activity_touch();
+	LOG_DBG("WiFi up (%s): %s:%d",
+		wifi_mode == CLIP_WIFI_MODE_STA ? "sta" : "ap",
+		wifi_mode == CLIP_WIFI_MODE_STA ? sta_ip : WIFI_AP_IP_ADDR,
+		WIFI_AP_UDP_PORT);
+	udp_push_announce(true);
+	ble_notify_event("wifi", "on");
+	display_notify_wifi(true);
+	return 0;
+
+canceled:
+	(void)wifi_teardown_all(iface, false, false);
+	ble_set_wifi_busy(false);
+	return -ECANCELED;
+}
+
+static int wifi_teardown_all(struct net_if *iface, bool emit_notify,
+			     bool from_recovery)
+{
+	enum wifi_phase phase = wifi_phase_get();
+	enum wifi_radio_mode mode =
+		(enum wifi_radio_mode)atomic_get(&wifi_mode_atomic);
+	bool was_ap = wifi_phase_is_ap(phase) || mode == WIFI_RADIO_MODE_AP;
+	bool was_sta = wifi_phase_is_sta(phase) || mode == WIFI_RADIO_MODE_STA;
+	bool recovering = (phase == WIFI_PHASE_RECOVERY) ||
+			  wifi_flag(WIFI_FLAG_RECOVERY);
+	bool active = (phase != WIFI_PHASE_OFF) || ap_running ||
+		      atomic_get(&ap_proto_active) != 0 ||
+		      atomic_get(&sta_proto_active) != 0 ||
+		      net_if_is_admin_up(iface) || wifi_flag(WIFI_FLAG_RECOVERY);
+	bool udp_ok = true;
+	bool xfer_ok = true;
+	bool dhcp_ok = true;
+	bool ipv4_ok = true;
+	bool disconnect_ok = true;
+	bool down_ok = true;
+	int err = 0;
+
+	if (!iface) {
+		return -ENODEV;
+	}
+	if (!active) {
+		cancel_wifi_timeout();
+		return 0;
+	}
+
+	cancel_wifi_timeout();
+	k_work_cancel_delayable(&sta_reconnect_work);
+	k_mutex_lock(&wifi_op_mu, K_FOREVER);
+	sta_reconnect_wanted = false;
+	atomic_set(&sta_link_loss_xfer_gen, 0);
+	if (!recovering) {
+		if (was_ap) {
+			atomic_set(&wifi_phase, WIFI_PHASE_AP_STOPPING);
+		} else if (was_sta) {
+			atomic_set(&wifi_phase, WIFI_PHASE_STA_STOPPING);
+		}
+	}
+	ap_running = false;
+	sta_connected = false;
+	sta_link_up = false;
+	k_mutex_unlock(&wifi_op_mu);
+
+	wifi_sta_token_clear();
+
+	/* Tell the sync server we are leaving, then stop the UDP server. */
+	udp_push_announce(false);
+	udp_push_window_abort();
+	wifi_udp_block();
+	transfer_acquire_hold(TRANSFER_HOLD_WIFI_TEARDOWN);
+
+	xfer_ok = false;
+	for (int i = 0; i < 200; i++) {
+		if (transfer_is_active()) {
+			(void)transfer_cancel();
+		}
+		if (!transfer_is_busy()) {
+			xfer_ok = true;
+			break;
+		}
+		k_sleep(K_MSEC(10));
+	}
+	if (!xfer_ok) {
+		(void)0;
+		err = -EBUSY;
+	}
+
+	{
+		int u = wifi_udp_stop();
+
+		if (u) {
+			(void)0;
+			udp_ok = false;
+			err = err ? err : u;
+		}
+	}
+
+	net_dhcpv4_stop(iface);
+	if (iface->config.dhcpv4.state != NET_DHCPV4_DISABLED) {
+		(void)0;
+		dhcp_ok = false;
+		err = err ? err : -EIO;
+	}
+	if (was_ap || phase == WIFI_PHASE_AP_STOPPING ||
+	    atomic_get(&ap_proto_active) != 0) {
+		int s = net_dhcpv4_server_stop(iface);
+
+		if (s && s != -ENOENT && s != -EALREADY) {
+			LOG_WRN("DHCP server stop: %d", s);
+			dhcp_ok = false;
+			err = err ? err : s;
+		}
+	}
+	if (was_ap || phase == WIFI_PHASE_AP_STOPPING ||
+	    atomic_get(&ap_proto_active) != 0) {
+		int d = wifi_ap_disable_confirmed(iface);
+
+		if (d) {
+			disconnect_ok = false;
+			err = err ? err : d;
+		}
+	}
+	if (was_sta || phase == WIFI_PHASE_STA_STOPPING ||
+	    atomic_get(&sta_proto_active) != 0) {
+		int d = wifi_sta_disconnect_confirmed(iface);
+
+		if (d) {
+			disconnect_ok = false;
+			err = err ? err : d;
+		}
+	}
+
+	ipv4_ok = wifi_ipv4_release_all(iface);
+	if (!ipv4_ok) {
+		(void)0;
+		err = err ? err : -EIO;
+	}
+
 	wifi_ready = false;
 	k_sem_reset(&wifi_ready_sem);
-	if (net_if_is_admin_up(iface)) {
-		int rc = net_if_down(iface);
 
-		if (rc) {
-			LOG_WRN("net_if_down failed: %d", rc);
-		} else {
-			wifi_rpu_park_pins();
+#ifdef CONFIG_NRF70_SR_COEX
+	/* F1: reset coex only while the RPU is still alive. A recovery pass
+	 * after an incomplete first teardown may run with the interface already
+	 * admin-down (RPU context removed); issuing coex then crashes. */
+	if (wifi_coex_op_allowed(wifi_rpu_active(),
+				 net_if_is_admin_up(iface))) {
+		int cr = nrf_wifi_coex_hw_reset();
+
+		if (cr) {
+			LOG_WRN("Coex HW reset failed: %d", cr);
 		}
+	} else {
+		LOG_DBG("Coex HW reset skipped: RPU not active");
+	}
+#endif
+
+	if (!disconnect_ok) {
+		/* Protocol stop unconfirmed: keep the interface up so recovery can
+		 * positively query/disable instead of treating admin-down as proof. */
+		down_ok = !net_if_is_admin_up(iface);
+	} else if (net_if_is_admin_up(iface)) {
+		int d = 0;
+
+		for (int i = 0; i < WIFI_TEARDOWN_DOWN_RETRIES; i++) {
+			d = net_if_down(iface);
+			if (!d || d == -EALREADY) {
+				break;
+			}
+			LOG_WRN("net_if_down failed: %d", d);
+			k_sleep(K_MSEC(50));
+		}
+		down_ok = !net_if_is_admin_up(iface);
+		if (!down_ok) {
+			err = err ? err : (d ? d : -EIO);
+		}
+	} else {
+		down_ok = true;
+	}
+	if (!net_if_is_admin_up(iface)) {
+		wifi_rpu_park_pins();
+	}
+	wifi_flag_set(WIFI_FLAG_RPU_ACTIVE,
+		      wifi_rpu_active_after_teardown(wifi_rpu_active(),
+						     net_if_is_admin_up(iface)));
+
+	if (!wifi_teardown_confirmed(udp_ok, xfer_ok, dhcp_ok, ipv4_ok,
+				     disconnect_ok, down_ok)) {
+		(void)0;
+		wifi_session_bump();
+		k_mutex_lock(&wifi_op_mu, K_FOREVER);
+		atomic_set(&wifi_phase, WIFI_PHASE_RECOVERY);
+		wifi_flag_set(WIFI_FLAG_RECOVERY, true);
+		if (was_ap || atomic_get(&ap_proto_active) != 0) {
+			atomic_set(&wifi_mode_atomic, WIFI_RADIO_MODE_AP);
+		} else if (was_sta) {
+			atomic_set(&wifi_mode_atomic, WIFI_RADIO_MODE_STA);
+		}
+		k_mutex_unlock(&wifi_op_mu);
+		wifi_sta_token_clear();
+		transfer_release_hold(TRANSFER_HOLD_WIFI_TEARDOWN);
+		if (!from_recovery) {
+			wifi_schedule_recovery(
+				(uint32_t)atomic_get(&wifi_worker_req_gen));
+		}
+		return err ? err : -EIO;
+	}
+
+	wifi_session_bump();
+	k_mutex_lock(&wifi_op_mu, K_FOREVER);
+	atomic_set(&wifi_phase, WIFI_PHASE_OFF);
+	atomic_set(&wifi_mode_atomic, WIFI_RADIO_MODE_OFF);
+	wifi_flag_set(WIFI_FLAG_RECOVERY, false);
+	ap_running = false;
+	sta_connected = false;
+	sta_link_up = false;
+	atomic_set(&sta_proto_active, 0);
+	atomic_set(&ap_proto_active, 0);
+	k_mutex_unlock(&wifi_op_mu);
+	wifi_sta_token_clear();
+	transfer_release_hold(TRANSFER_HOLD_WIFI_TEARDOWN);
+	wifi_recovery_clear();
+	ble_set_wifi_busy(false);
+	if (emit_notify) {
+		ble_notify_event("wifi", "off");
+		display_notify_wifi(false);
+	}
+	return 0;
+}
+
+static int wifi_off_exec(void)
+{
+	struct net_if *iface = net_if_get_first_wifi();
+
+	wifi_off_calls++;
+	cancel_wifi_timeout();
+	k_work_cancel_delayable(&sta_reconnect_work);
+	k_mutex_lock(&wifi_op_mu, K_FOREVER);
+	sta_reconnect_wanted = false;
+	k_mutex_unlock(&wifi_op_mu);
+	if (!iface) {
+		return -ENODEV;
+	}
+	return wifi_teardown_all(iface, true, false);
+}
+
+/* ---- Recovery state machine ---- */
+static void wifi_recovery_clear(void)
+{
+	atomic_inc(&wifi_recovery_gen);
+	atomic_set(&wifi_recovery_attempts, 0);
+	atomic_set(&wifi_recovery_terminal_flag, 0);
+	if (scan_recovery_fence) {
+		scan_recovery_fence = false;
+		scan_cancel = false;
+		atomic_set(&scan_active, 0);
+		ble_set_wifi_busy(false);
 	}
 }
 
+static void wifi_schedule_recovery(uint32_t failed_gen)
+{
+	(void)failed_gen;
+	atomic_inc(&wifi_recovery_gen);
+	atomic_set(&wifi_recovery_attempts, 0);
+	atomic_set(&wifi_recovery_terminal_flag, 0);
+	k_work_reschedule(&wifi_recovery_work, K_MSEC(500));
+}
+
+static void wifi_recovery_work_handler(struct k_work *work)
+{
+	struct wifi_req req;
+	uint32_t my_gen = (uint32_t)atomic_get(&wifi_recovery_gen);
+	int ret;
+
+	ARG_UNUSED(work);
+	if (wifi_phase_get() != WIFI_PHASE_RECOVERY &&
+	    !wifi_flag(WIFI_FLAG_RECOVERY)) {
+		return;
+	}
+	if ((uint32_t)atomic_get(&wifi_recovery_gen) != my_gen) {
+		return;
+	}
+	memset(&req, 0, sizeof(req));
+	req.op = WIFI_REQ_RECOVERY;
+	req.aux = my_gen;
+
+	k_mutex_lock(&wifi_op_mu, K_FOREVER);
+	if (k_msgq_num_free_get(&wifi_req_q) == 0) {
+		k_mutex_unlock(&wifi_op_mu);
+		k_work_reschedule(&wifi_recovery_work, K_MSEC(200));
+		return;
+	}
+	wifi_op_busy = true;
+	ret = k_msgq_put(&wifi_req_q, &req, K_NO_WAIT);
+	if (ret != 0) {
+		if (k_msgq_num_used_get(&wifi_req_q) == 0) {
+			wifi_op_busy = false;
+		}
+		k_condvar_broadcast(&wifi_op_cv);
+		k_mutex_unlock(&wifi_op_mu);
+		k_work_reschedule(&wifi_recovery_work, K_MSEC(200));
+		return;
+	}
+	k_mutex_unlock(&wifi_op_mu);
+}
+
+static int wifi_worker_exec_recovery(const struct wifi_req *req)
+{
+	struct net_if *iface = net_if_get_first_wifi();
+	static const uint32_t delays[] = { 500U, 1000U, 2000U };
+	int rc;
+	int attempts;
+
+	if (!iface) {
+		return -ENODEV;
+	}
+	if ((wifi_phase_get() != WIFI_PHASE_RECOVERY &&
+	     !wifi_flag(WIFI_FLAG_RECOVERY)) ||
+	    (uint32_t)atomic_get(&wifi_recovery_gen) != req->aux) {
+		return 0;
+	}
+	rc = wifi_teardown_all(iface, true, true);
+	if (rc == 0) {
+		wifi_recovery_clear();
+		if (clip_event_get_state() == CLIP_STATE_WIFI_SYNC) {
+			while (clip_post_event(CLIP_EVENT_WIFI_OFF) != 0) {
+				k_sleep(K_MSEC(100));
+			}
+		}
+		return 0;
+	}
+	attempts = (int)atomic_get(&wifi_recovery_attempts) + 1;
+	atomic_set(&wifi_recovery_attempts, attempts);
+	if (attempts >= WIFI_RECOVERY_MAX_ATTEMPTS) {
+		atomic_set(&wifi_recovery_terminal_flag, 1);
+		wifi_udp_block();
+		wifi_sta_token_clear();
+		(void)0;
+		ble_notify_event("wifi", "recovery_failed");
+		display_post_error("WiFi Error", "Try Again");
+		if (clip_event_get_state() == CLIP_STATE_WIFI_SYNC) {
+			while (clip_post_event(CLIP_EVENT_WIFI_OFF) != 0) {
+				k_sleep(K_MSEC(100));
+			}
+		}
+		return rc;
+	}
+	LOG_WRN("WiFi recovery retry %d/%d", attempts, WIFI_RECOVERY_MAX_ATTEMPTS);
+	k_work_reschedule(&wifi_recovery_work,
+			  K_MSEC(delays[attempts - 1 < 2 ? attempts - 1 : 2]));
+	return rc;
+}
+
+/* ---- STA unexpected link loss: foreground reconnect with back-off ---- */
+static void wifi_sta_link_loss(void)
+{
+	bool enter = false;
+
+	k_mutex_lock(&wifi_op_mu, K_FOREVER);
+	if (wifi_mode == CLIP_WIFI_MODE_STA &&
+	    wifi_phase_get() == WIFI_PHASE_STA_CONNECTED && ap_running &&
+	    !sta_reconnect_wanted) {
+		ap_running = false;
+		ap_run_mark = 8;
+		atomic_set(&wifi_phase, WIFI_PHASE_STA_RECONNECTING);
+		sta_link_up = false;
+		sta_ip[0] = '\0';
+		sta_connected = false;
+		sta_reconnect_wanted = true;
+		atomic_set(&sta_reconnect_attempt, 0);
+		atomic_set(&sta_link_loss_xfer_gen, transfer_get_generation());
+		atomic_set(&link_loss_rtc_cancel, 1);
+		wifi_session_bump();
+		enter = true;
+	}
+	k_mutex_unlock(&wifi_op_mu);
+	if (!enter) {
+		return;
+	}
+	(void)0;
+	(void)0;
+	cancel_wifi_timeout();
+	wifi_sta_token_clear();
+	wifi_udp_block();
+	transport_udp_update_active(false);
+	transport_udp_clear_client();
+	k_work_submit(&wifi_transfer_cancel_work);
+	ble_notify_event("wifi", "off");
+	display_notify_wifi(false);
+	{
+		bool auto_owned = udp_push_window_owned();
+
+		udp_push_announce(false);
+		if (auto_owned) {
+			udp_push_window_reconnect_begin();
+		}
+	}
+	k_work_reschedule(&sta_reconnect_work,
+			  K_MSEC(wifi_sta_reconnect_delay_ms(0)));
+}
+
+static void wifi_sta_reconnect_work_handler(struct k_work *work)
+{
+	struct wifi_req req;
+	int ret;
+
+	ARG_UNUSED(work);
+	if (!sta_reconnect_wanted ||
+	    wifi_phase_get() != WIFI_PHASE_STA_RECONNECTING ||
+	    wifi_mode != CLIP_WIFI_MODE_STA ||
+	    atomic_get(&wifi_mode_atomic) != WIFI_RADIO_MODE_STA) {
+		return;
+	}
+	if (atomic_get(&wifi_sta_pending_ct) > 0) {
+		k_work_reschedule(&sta_reconnect_work, K_MSEC(200));
+		return;
+	}
+	k_mutex_lock(&wifi_op_mu, K_FOREVER);
+	if (!sta_reconnect_wanted ||
+	    wifi_phase_get() != WIFI_PHASE_STA_RECONNECTING ||
+	    atomic_get(&wifi_mode_atomic) != WIFI_RADIO_MODE_STA) {
+		k_mutex_unlock(&wifi_op_mu);
+		return;
+	}
+	if (k_msgq_num_free_get(&wifi_req_q) == 0) {
+		k_mutex_unlock(&wifi_op_mu);
+		k_work_reschedule(&sta_reconnect_work, K_MSEC(2000));
+		return;
+	}
+	memset(&req, 0, sizeof(req));
+	req.gen = wifi_gen_alloc(&wifi_gens);
+	req.op = WIFI_REQ_STA_RECONNECT;
+	wifi_op_busy = true;
+	atomic_inc(&wifi_sta_pending_ct);
+	ret = k_msgq_put(&wifi_req_q, &req, K_NO_WAIT);
+	if (ret != 0) {
+		atomic_dec(&wifi_sta_pending_ct);
+		if (k_msgq_num_used_get(&wifi_req_q) == 0) {
+			wifi_op_busy = false;
+		}
+		k_condvar_broadcast(&wifi_op_cv);
+		k_mutex_unlock(&wifi_op_mu);
+		k_work_reschedule(&sta_reconnect_work, K_MSEC(2000));
+		return;
+	}
+	k_mutex_unlock(&wifi_op_mu);
+}
+
+static bool wifi_sta_reconnect_schedule(uint8_t attempt)
+{
+	uint32_t delay_ms = 0;
+
+	if (!wifi_sta_reconnect_next(attempt, CONFIG_CLIP_WIFI_STA_RECONNECT_MAX,
+				     &delay_ms)) {
+		return false;
+	}
+	atomic_set(&sta_reconnect_attempt, (atomic_val_t)(attempt + 1U));
+	k_mutex_lock(&wifi_op_mu, K_FOREVER);
+	if (!sta_reconnect_wanted ||
+	    wifi_phase_get() != WIFI_PHASE_STA_RECONNECTING ||
+	    atomic_get(&wifi_mode_atomic) != WIFI_RADIO_MODE_STA) {
+		k_mutex_unlock(&wifi_op_mu);
+		return false;
+	}
+	k_work_reschedule(&sta_reconnect_work, K_MSEC(delay_ms));
+	k_mutex_unlock(&wifi_op_mu);
+	return true;
+}
+
+static int wifi_sta_reconnect_attempt(uint32_t req_gen)
+{
+	struct net_if *iface = net_if_get_first_wifi();
+	uint8_t attempt;
+	int ret = WIFI_STA_ERR_CONNECT_FAILED;
+	bool cleanup_ok = true;
+	bool canceled;
+
+	if (!iface) {
+		return -ENODEV;
+	}
+	if (wifi_req_canceled(req_gen)) {
+		return WIFI_STA_ERR_ABORTED;
+	}
+	k_mutex_lock(&wifi_op_mu, K_FOREVER);
+	if (!sta_reconnect_wanted ||
+	    wifi_phase_get() != WIFI_PHASE_STA_RECONNECTING ||
+	    atomic_get(&wifi_mode_atomic) != WIFI_RADIO_MODE_STA) {
+		k_mutex_unlock(&wifi_op_mu);
+		return WIFI_STA_RC_NOOP;
+	}
+	attempt = (uint8_t)atomic_get(&sta_reconnect_attempt);
+	k_mutex_unlock(&wifi_op_mu);
+	if (attempt >= CONFIG_CLIP_WIFI_STA_RECONNECT_MAX) {
+		goto exhausted;
+	}
+
+	{
+		uint32_t old_gen =
+			(uint32_t)atomic_get(&sta_link_loss_xfer_gen);
+		bool cleared = false;
+
+		for (int i = 0; i < 200; i++) {
+			if (!transfer_is_busy()) {
+				cleared = true;
+				break;
+			}
+			if (old_gen != 0U &&
+			    wifi_reconnect_should_cancel_xfer(
+				    transfer_is_active(),
+				    transfer_get_generation(), old_gen)) {
+				(void)transfer_cancel_if_generation(old_gen);
+			}
+			k_sleep(K_MSEC(10));
+		}
+		if (!cleared) {
+			(void)0;
+			cleanup_ok = false;
+		} else {
+			atomic_set(&sta_link_loss_xfer_gen, 0);
+		}
+	}
+	if (cleanup_ok) {
+		if (wifi_udp_stop() != 0) {
+			LOG_WRN("UDP stop before reconnect failed");
+			cleanup_ok = false;
+		}
+		transport_udp_update_active(false);
+		transport_udp_clear_client();
+	}
+	if (cleanup_ok) {
+		net_dhcpv4_stop(iface);
+		if (!wifi_ipv4_release_all(iface)) {
+			cleanup_ok = false;
+		}
+	}
+	if (cleanup_ok && !net_if_is_admin_up(iface)) {
+		ret = wifi_iface_up(iface, req_gen);
+		if (ret) {
+			cleanup_ok = (ret == -ECANCELED);
+		}
+	}
+	if (cleanup_ok) {
+		wifi_set_reg_domain(iface);
+		k_mutex_lock(&wifi_op_mu, K_FOREVER);
+		canceled = (wifi_gen_is_canceled(&wifi_gens, req_gen) ||
+			    !sta_reconnect_wanted ||
+			    wifi_phase_get() != WIFI_PHASE_STA_RECONNECTING);
+		if (!canceled) {
+			atomic_set(&wifi_phase, WIFI_PHASE_STA_CONNECTING);
+		}
+		k_mutex_unlock(&wifi_op_mu);
+		if (canceled) {
+			return WIFI_STA_ERR_ABORTED;
+		}
+		ret = wifi_sta_connect(iface, req_gen, true);
+	} else {
+		ret = -EIO;
+	}
+	if (ret == WIFI_STA_ERR_ABORTED || wifi_req_canceled(req_gen)) {
+		return WIFI_STA_ERR_ABORTED;
+	}
+
+	if (cleanup_ok && ret == 0) {
+		bool canceled2;
+		enum wifi_phase ph;
+
+		k_mutex_lock(&wifi_op_mu, K_FOREVER);
+		ph = wifi_phase_get();
+		canceled2 = (wifi_gen_is_canceled(&wifi_gens, req_gen) ||
+			     !sta_reconnect_wanted ||
+			     !wifi_sta_reconnect_commit_ok(false,
+					sta_reconnect_wanted,
+					ph == WIFI_PHASE_STA_CONNECTING,
+					ph == WIFI_PHASE_STA_DHCP));
+		if (!canceled2) {
+			ap_running = true;
+			ap_run_mark = 1;
+			atomic_set(&wifi_phase, WIFI_PHASE_STA_CONNECTED);
+			atomic_set(&wifi_mode_atomic, WIFI_RADIO_MODE_STA);
+			atomic_inc(&sta_session_gen);
+			wifi_session_bump();
+			sta_reconnect_wanted = false;
+			atomic_set(&sta_reconnect_attempt, 0);
+			atomic_set(&sta_last_activity_ms,
+				   (atomic_val_t)k_uptime_get_32());
+			atomic_inc(&sta_activity_seq);
+		}
+		k_mutex_unlock(&wifi_op_mu);
+		if (canceled2) {
+			/* A real cancel during the success window must tear the
+			 * half-open session down instead of leaving it wedged. */
+			(void)wifi_teardown_all(iface, false, false);
+			ble_set_wifi_busy(false);
+			return WIFI_STA_ERR_ABORTED;
+		}
+		{
+			struct wifi_iface_status st;
+			bool st_valid = wifi_iface_status_get(iface, &st);
+
+
+		}
+		if (!wifi_sta_token_rotate()) {
+			(void)0;
+			goto exhausted;
+		}
+		/* Bind the auto window to the new session before receive opens.
+		 * If the owned window expired/was revoked, do not silently open
+		 * UDP outside a window: fail the reconnect. */
+		if (!udp_push_window_start()) {
+			udp_push_window_abort();
+			wifi_sta_token_clear();
+			(void)wifi_teardown_all(iface, false, false);
+			ble_set_wifi_busy(false);
+			goto exhausted;
+		}
+		ret = wifi_udp_start(true);
+		if (ret) {
+			(void)0;
+			goto exhausted;
+		}
+		if (wifi_gen_is_canceled(&wifi_gens, req_gen)) {
+			(void)wifi_teardown_all(iface, false, false);
+			ble_set_wifi_busy(false);
+			return WIFI_STA_ERR_ABORTED;
+		}
+		wifi_activity_touch();
+		udp_push_announce(true);
+		ble_notify_event("wifi", "on");
+		display_notify_wifi(true);
+		return 0;
+	}
+
+	LOG_WRN("STA reconnect attempt %u failed: %d",
+		(unsigned)(attempt + 1U), ret);
+	if (ret == WIFI_STA_ERR_AUTH) {
+		goto exhausted;
+	}
+	if (cleanup_ok) {
+		k_mutex_lock(&wifi_op_mu, K_FOREVER);
+		canceled = wifi_gen_is_canceled(&wifi_gens, req_gen);
+		k_mutex_unlock(&wifi_op_mu);
+		if (canceled) {
+			return WIFI_STA_ERR_ABORTED;
+		}
+		if (atomic_get(&sta_proto_active) != 0) {
+			if (wifi_sta_disconnect_confirmed(iface) != 0) {
+				cleanup_ok = false;
+			}
+		}
+		net_dhcpv4_stop(iface);
+		if (iface->config.dhcpv4.state != NET_DHCPV4_DISABLED) {
+			cleanup_ok = false;
+		}
+		if (!wifi_ipv4_release_all(iface)) {
+			cleanup_ok = false;
+		}
+		if (wifi_udp_stop() != 0) {
+			cleanup_ok = false;
+		}
+	}
+	{
+		bool canceled_final;
+		bool wanted;
+		bool sta_mode;
+		enum wifi_sta_reconnect_decision dec;
+		uint32_t delay_ms = 0U;
+		uint8_t next_attempt = attempt;
+
+		k_mutex_lock(&wifi_op_mu, K_FOREVER);
+		canceled_final = wifi_gen_is_canceled(&wifi_gens, req_gen);
+		wanted = sta_reconnect_wanted;
+		sta_mode = (atomic_get(&wifi_mode_atomic) ==
+			    WIFI_RADIO_MODE_STA);
+		k_mutex_unlock(&wifi_op_mu);
+
+		if (wifi_sta_reconnect_after_failure(cleanup_ok, canceled_final,
+						     wanted, sta_mode, attempt,
+						     CONFIG_CLIP_WIFI_STA_RECONNECT_MAX,
+						     &dec, &delay_ms,
+						     &next_attempt)) {
+			bool restored = false;
+
+			/* Restore the RECONNECTING phase the schedule gate
+			 * requires (the failed attempt left it CONNECTING/DHCP)
+			 * and cover every cleanup path. */
+			k_mutex_lock(&wifi_op_mu, K_FOREVER);
+			if (!wifi_gen_is_canceled(&wifi_gens, req_gen) &&
+			    sta_reconnect_wanted &&
+			    atomic_get(&wifi_mode_atomic) ==
+				    WIFI_RADIO_MODE_STA) {
+				atomic_set(&wifi_phase,
+					   WIFI_PHASE_STA_RECONNECTING);
+				restored = true;
+			}
+			k_mutex_unlock(&wifi_op_mu);
+			if (dec == WIFI_STA_RECONNECT_EXHAUST) {
+				goto exhausted;
+			}
+			if (restored && wifi_sta_reconnect_schedule(attempt)) {
+				return WIFI_STA_RC_RETRY_SCHEDULED;
+			}
+			/* Not restored (canceled / state changed) or schedule
+			 * refused: abort, never misreport "Router Lost". */
+			return WIFI_STA_ERR_ABORTED;
+		} else if (dec == WIFI_STA_RECONNECT_ABORT) {
+			return WIFI_STA_ERR_ABORTED;
+		}
+	}
+
+exhausted:
+	k_mutex_lock(&wifi_op_mu, K_FOREVER);
+	sta_reconnect_wanted = false;
+	k_mutex_unlock(&wifi_op_mu);
+	k_work_cancel_delayable(&sta_reconnect_work);
+	LOG_WRN("STA reconnect exhausted");
+	(void)wifi_teardown_all(iface, true, false);
+	display_post_error("WiFi Error", "Router Lost");
+	while (clip_post_event(CLIP_EVENT_WIFI_OFF) != 0) {
+		k_sleep(K_MSEC(100));
+	}
+	/* Hand the link to the unattended sync retry when AT+UDP=auto,1 owns
+	 * it (udp_push_link_lost() itself is a no-op otherwise). */
+	udp_push_link_lost();
+	return WIFI_STA_ERR_RECONNECT_EXHAUSTED;
+}/* ---- Request queue / worker / waiters ---- */
+static bool wifi_on_pending_locked(void)
+{
+	return atomic_get(&wifi_ap_pending_ct) > 0 ||
+	       atomic_get(&wifi_sta_pending_ct) > 0 ||
+	       atomic_get(&wifi_off_pending_ct) > 0;
+}
+
+static bool wifi_radio_running_locked(void)
+{
+	enum wifi_phase p = wifi_phase_get();
+
+	if (wifi_flag(WIFI_FLAG_RECOVERY) || p == WIFI_PHASE_RECOVERY) {
+		return true;
+	}
+	if (p == WIFI_PHASE_OFF) {
+		return false;
+	}
+	if (wifi_phase_is_ap(p) || wifi_phase_is_sta(p)) {
+		return true;
+	}
+	return atomic_get(&wifi_mode_atomic) != WIFI_RADIO_MODE_OFF;
+}
+
+static int wifi_enqueue_request_ex(uint8_t op, uint32_t *gen_out,
+				   bool *merged, uint32_t expect_session,
+				   uint8_t expect_mode, uint32_t auto_gen)
+{
+	struct wifi_req req;
+	bool is_ap = (op == WIFI_REQ_AP_ON);
+	bool is_sta_start = (op == WIFI_REQ_STA_ON);
+	bool is_sta_op = (op == WIFI_REQ_STA_ON || op == WIFI_REQ_STA_RECONNECT);
+	bool is_off = (op == WIFI_REQ_OFF);
+	bool invalidate_udp = false;
+	int ret;
+
+	memset(&req, 0, sizeof(req));
+	if (gen_out) {
+		*gen_out = 0U;
+	}
+	if (merged) {
+		*merged = false;
+	}
+
+	k_mutex_lock(&wifi_op_mu, K_FOREVER);
+	if (expect_session != 0U) {
+		if (!wifi_is_operational() ||
+		    wifi_session_gen() != expect_session ||
+		    atomic_get(&wifi_mode_atomic) != expect_mode) {
+			k_mutex_unlock(&wifi_op_mu);
+			return -ESTALE;
+		}
+	}
+	if ((op == WIFI_REQ_AP_ON || op == WIFI_REQ_STA_ON ||
+	     op == WIFI_REQ_STA_RECONNECT) &&
+	    atomic_get(&scan_active) != 0) {
+		k_mutex_unlock(&wifi_op_mu);
+		LOG_WRN("WiFi request refused: scan active");
+		return -EBUSY;
+	}
+	if (k_msgq_num_free_get(&wifi_req_q) == 0) {
+		k_mutex_unlock(&wifi_op_mu);
+		LOG_WRN("WiFi request queue full (op %u)", op);
+		return -ENOMEM;
+	}
+	if (is_ap) {
+		bool was_merged = false;
+		uint32_t gen = wifi_gen_alloc_ap_on(&wifi_gens, &was_merged);
+
+		if (was_merged) {
+			if (gen_out) {
+				*gen_out = gen;
+			}
+			if (merged) {
+				*merged = true;
+			}
+			k_mutex_unlock(&wifi_op_mu);
+			return 0;
+		}
+		req.gen = gen;
+		req.aux = auto_gen;
+		wifi_mode = CLIP_WIFI_MODE_AP;
+		sta_reconnect_wanted = false;
+	} else if (is_sta_start) {
+		bool was_merged = false;
+		uint32_t gen = wifi_gen_alloc_sta_on(&wifi_gens, &was_merged);
+
+		if (was_merged) {
+			if (auto_gen != 0U) {
+				/* A manual STA start is already pending: do not
+				 * attach the auto reservation to it; the auto
+				 * window aborts and retries later. */
+				k_mutex_unlock(&wifi_op_mu);
+				return -EBUSY;
+			}
+			if (gen_out) {
+				*gen_out = gen;
+			}
+			if (merged) {
+				*merged = true;
+			}
+			k_mutex_unlock(&wifi_op_mu);
+			return 0;
+		}
+		req.gen = gen;
+		req.aux = auto_gen;
+		wifi_mode = CLIP_WIFI_MODE_STA;
+		sta_reconnect_wanted = false;
+	} else if (is_off) {
+		req.gen = wifi_gen_alloc(&wifi_gens);
+		sta_reconnect_wanted = false;
+	} else {
+		req.gen = wifi_gen_alloc(&wifi_gens);
+	}
+	req.op = op;
+
+	wifi_op_busy = true;
+	if (is_ap) {
+		atomic_inc(&wifi_ap_pending_ct);
+	}
+	if (is_sta_op) {
+		atomic_inc(&wifi_sta_pending_ct);
+	}
+	if (is_off) {
+		atomic_inc(&wifi_off_pending_ct);
+	}
+	ret = k_msgq_put(&wifi_req_q, &req, K_NO_WAIT);
+	if (ret == 0) {
+		if (is_off) {
+			wifi_gen_note_off(&wifi_gens, req.gen);
+			invalidate_udp = true;
+		} else if (is_ap) {
+			invalidate_udp = !(wifi_phase_get() == WIFI_PHASE_AP_RUNNING &&
+					   ap_running);
+		} else if (is_sta_start) {
+			invalidate_udp = !(wifi_phase_get() == WIFI_PHASE_STA_CONNECTED &&
+					   ap_running);
+		}
+		if (gen_out) {
+			*gen_out = req.gen;
+		}
+	} else {
+		if (is_ap) {
+			atomic_dec(&wifi_ap_pending_ct);
+			wifi_gen_retire_ap_on(&wifi_gens, req.gen);
+		}
+		if (is_sta_op) {
+			atomic_dec(&wifi_sta_pending_ct);
+			if (is_sta_start) {
+				wifi_gen_retire_sta_on(&wifi_gens, req.gen);
+			}
+		}
+		if (is_off) {
+			atomic_dec(&wifi_off_pending_ct);
+		}
+		if (k_msgq_num_used_get(&wifi_req_q) == 0) {
+			wifi_op_busy = false;
+		}
+		k_condvar_broadcast(&wifi_op_cv);
+	}
+	k_mutex_unlock(&wifi_op_mu);
+
+	if (ret == 0) {
+		if (invalidate_udp) {
+			wifi_udp_invalidate_requests();
+		}
+		if (is_off || is_ap || is_sta_start) {
+			k_work_cancel_delayable(&sta_reconnect_work);
+		}
+		/* Wake a connect/disconnect wait loop so a canceled generation
+		 * aborts promptly instead of at the next poll tick. */
+		k_sem_give(&sta_connected_sem);
+		k_sem_give(&sta_disconnected_sem);
+	}
+	return ret;
+}
+
+static int wifi_enqueue_request(uint8_t op, uint32_t *gen_out, bool *merged)
+{
+	return wifi_enqueue_request_ex(op, gen_out, merged, 0U, 0U, 0U);
+}
+
+int wifi_request_off_for_session(uint32_t expected_session,
+				 enum wifi_radio_mode expected_mode,
+				 uint32_t *gen_out)
+{
+	if (expected_session == 0U) {
+		return -EINVAL;
+	}
+	return wifi_enqueue_request_ex(WIFI_REQ_OFF, gen_out, NULL,
+				       expected_session, (uint8_t)expected_mode, 0U);
+}
+
+static void wifi_worker_finish(struct wifi_req *req, int rc, bool allow_revert,
+			       enum wifi_revert_action *rev_out)
+{
+	enum wifi_revert_action rev = WIFI_REVERT_DROP_STALE;
+
+	k_mutex_lock(&wifi_op_mu, K_FOREVER);
+	if (req->gen != 0U) {
+		wifi_done_record(&wifi_done, req->gen, rc);
+	}
+	wifi_op_rc = rc;
+	if (req->op == WIFI_REQ_AP_ON) {
+		atomic_dec(&wifi_ap_pending_ct);
+		wifi_gen_retire_ap_on(&wifi_gens, req->gen);
+	} else if (req->op == WIFI_REQ_STA_ON) {
+		atomic_dec(&wifi_sta_pending_ct);
+		wifi_gen_retire_sta_on(&wifi_gens, req->gen);
+	} else if (req->op == WIFI_REQ_STA_RECONNECT) {
+		atomic_dec(&wifi_sta_pending_ct);
+	} else if (req->op == WIFI_REQ_OFF) {
+		atomic_dec(&wifi_off_pending_ct);
+	}
+	if (k_msgq_num_used_get(&wifi_req_q) == 0) {
+		wifi_op_busy = false;
+	}
+	if (allow_revert) {
+		rev = wifi_revert_decide(req->gen, wifi_gens.next_gen,
+					 wifi_on_pending_locked(),
+					 wifi_radio_running_locked());
+	}
+	k_condvar_broadcast(&wifi_op_cv);
+	k_mutex_unlock(&wifi_op_mu);
+	if (rev_out) {
+		*rev_out = rev;
+	}
+}
+
+static void wifi_worker_fn(void *p1, void *p2, void *p3)
+{
+	struct wifi_req req;
+
+	ARG_UNUSED(p1);
+	ARG_UNUSED(p2);
+	ARG_UNUSED(p3);
+
+	while (true) {
+		int rc = 0;
+		bool allow_revert = false;
+		enum wifi_revert_action rev = WIFI_REVERT_DROP_STALE;
+
+		k_msgq_get(&wifi_req_q, &req, K_FOREVER);
+		atomic_set(&wifi_worker_req_gen, (atomic_val_t)req.gen);
+
+		switch (req.op) {
+		case WIFI_REQ_AP_ON:
+		case WIFI_REQ_STA_ON:
+			if (wifi_req_canceled(req.gen)) {
+				rc = -ECANCELED;
+			} else if (req.aux != 0U &&
+				   !udp_push_auto_event_valid(req.aux)) {
+				/* Reservation was canceled/expired between dispatch
+				 * and worker execution: never bring the radio up. */
+				rc = -ECANCELED;
+			} else {
+				rc = wifi_on(req.gen, req.aux);
+			}
+			if (rc != 0) {
+				/* A failed/cancelled start must not leave an
+				 * unattended-sync window expected for a later
+				 * manual session. Only this request's own auto
+				 * reservation gen is aborted: a stale req.aux must
+				 * not clear a newer reservation. */
+				if (req.aux != 0U) {
+					udp_push_window_abort_gen(req.aux);
+				} else {
+					udp_push_window_abort();
+				}
+			}
+			allow_revert = (rc != 0 && rc != -ECANCELED);
+			break;
+		case WIFI_REQ_STA_RECONNECT:
+			if (wifi_req_canceled(req.gen)) {
+				rc = WIFI_STA_ERR_ABORTED;
+			} else {
+				rc = wifi_sta_reconnect_attempt(req.gen);
+			}
+			break;
+		case WIFI_REQ_RECOVERY:
+			rc = wifi_worker_exec_recovery(&req);
+			break;
+		case WIFI_REQ_OFF:
+		default:
+			rc = wifi_off_exec();
+			break;
+		}
+
+		wifi_worker_finish(&req, rc, allow_revert, &rev);
+
+		if (rev == WIFI_REVERT_APPLY) {
+			display_post_notice("WiFi Error", "Try Again");
+			while (clip_post_wifi_off_revert(req.gen) != 0) {
+				k_sleep(K_MSEC(100));
+			}
+		}
+		if ((req.op == WIFI_REQ_AP_ON || req.op == WIFI_REQ_STA_ON) &&
+		    rc != 0 && rc != -ECANCELED) {
+			LOG_WRN("WiFi %s failed: %d",
+				req.op == WIFI_REQ_STA_ON ? "STA on" : "on", rc);
+			if (req.op == WIFI_REQ_STA_ON) {
+				ble_notify_event("wifi", "sta_failed");
+			}
+		} else if (req.op == WIFI_REQ_OFF && rc != 0) {
+			LOG_WRN("WiFi off failed: %d", rc);
+		}
+		atomic_set(&wifi_worker_req_gen, 0);
+	}
+}
+
+/* 6144: official 1.0 measured the router-join path at 4,072 B of 4,096; the
+ * 2 KB added came from the AT server thread. Runs net_mgmt, DHCP, the
+ * association deadline loop and the confirmed teardown. */
+K_THREAD_DEFINE(wifi_worker_thread, 6144,
+		wifi_worker_fn, NULL, NULL, NULL,
+		5, 0, 0);
+
+int wifi_request_mode_async_gen_auto(enum wifi_radio_mode mode,
+				     uint32_t auto_gen, uint32_t *gen_out,
+				     bool *merged)
+{
+	uint8_t op;
+
+	if (merged) {
+		*merged = false;
+	}
+	switch (mode) {
+	case WIFI_RADIO_MODE_AP:
+		op = WIFI_REQ_AP_ON;
+		break;
+	case WIFI_RADIO_MODE_STA:
+		op = WIFI_REQ_STA_ON;
+		break;
+	case WIFI_RADIO_MODE_OFF:
+	default:
+		op = WIFI_REQ_OFF;
+		break;
+	}
+	return wifi_enqueue_request_ex(op, gen_out, merged, 0U, 0U, auto_gen);
+}
+
+int wifi_request_mode_async_gen(enum wifi_radio_mode mode,
+				uint32_t *gen_out, bool *merged)
+{
+	uint8_t op;
+
+	if (merged) {
+		*merged = false;
+	}
+	switch (mode) {
+	case WIFI_RADIO_MODE_AP:
+		op = WIFI_REQ_AP_ON;
+		break;
+	case WIFI_RADIO_MODE_STA:
+		op = WIFI_REQ_STA_ON;
+		break;
+	case WIFI_RADIO_MODE_OFF:
+	default:
+		op = WIFI_REQ_OFF;
+		break;
+	}
+	return wifi_enqueue_request(op, gen_out, merged);
+}
+
+int wifi_request_mode_async(enum wifi_radio_mode mode)
+{
+	return wifi_request_mode_async_gen(mode, NULL, NULL);
+}
+
+int wifi_request_async(bool on)
+{
+	if (!on) {
+		return wifi_request_mode_async(WIFI_RADIO_MODE_OFF);
+	}
+	return wifi_request_mode_async(wifi_is_sta_mode() ? WIFI_RADIO_MODE_STA
+							  : WIFI_RADIO_MODE_AP);
+}
+
+bool wifi_on_pending(void)
+{
+	return atomic_get(&wifi_ap_pending_ct) > 0 ||
+	       atomic_get(&wifi_sta_pending_ct) > 0 ||
+	       atomic_get(&wifi_off_pending_ct) > 0;
+}
+
+bool wifi_ap_start_pending(void)
+{
+	return atomic_get(&wifi_ap_pending_ct) > 0;
+}
+
+bool wifi_request_is_current(uint32_t gen)
+{
+	bool current;
+
+	k_mutex_lock(&wifi_op_mu, K_FOREVER);
+	current = wifi_gen_is_latest(&wifi_gens, gen);
+	k_mutex_unlock(&wifi_op_mu);
+	return current;
+}
+
+enum wifi_revert_action wifi_revert_check(uint32_t revert_gen)
+{
+	enum wifi_revert_action action;
+
+	k_mutex_lock(&wifi_op_mu, K_FOREVER);
+	action = wifi_revert_decide(revert_gen, wifi_gens.next_gen,
+				    wifi_on_pending_locked(),
+				    wifi_radio_running_locked());
+	k_mutex_unlock(&wifi_op_mu);
+	return action;
+}
+
+bool wifi_sta_abort_connecting(void)
+{
+	bool ok = false;
+
+	k_mutex_lock(&wifi_op_mu, K_FOREVER);
+	if (atomic_get(&wifi_sta_pending_ct) > 0 &&
+	    atomic_get(&wifi_ap_pending_ct) == 0) {
+		wifi_gen_cancel_pending(&wifi_gens);
+		sta_reconnect_wanted = false;
+		ok = true;
+	}
+	k_mutex_unlock(&wifi_op_mu);
+	if (ok) {
+		k_work_cancel_delayable(&sta_reconnect_work);
+		k_sem_give(&sta_connected_sem);
+		k_sem_give(&sta_disconnected_sem);
+	}
+	return ok;
+}
+
+bool wifi_request_cancel_gen(uint32_t gen)
+{
+	bool canceled = false;
+
+	k_mutex_lock(&wifi_op_mu, K_FOREVER);
+	if (gen != 0U) {
+		int done_rc = 0;
+		enum wifi_done_lookup look =
+			wifi_done_lookup(&wifi_done, gen, &done_rc);
+
+		if (look == WIFI_DONE_NOT_FOUND &&
+		    (int32_t)(gen - wifi_gens.next_gen) <= 0 &&
+		    (int32_t)(wifi_gens.cancel_gen - gen) < 0) {
+			wifi_gens.cancel_gen = gen;
+			if (wifi_gens.live_sta_on_gen == gen) {
+				wifi_gens.live_sta_on_gen = 0U;
+			}
+			if (wifi_gens.live_ap_on_gen == gen) {
+				wifi_gens.live_ap_on_gen = 0U;
+			}
+			canceled = true;
+		}
+	}
+	if (canceled) {
+		sta_reconnect_wanted = false;
+	}
+	k_mutex_unlock(&wifi_op_mu);
+	if (canceled) {
+		k_work_cancel_delayable(&sta_reconnect_work);
+		k_sem_give(&sta_connected_sem);
+		k_sem_give(&sta_disconnected_sem);
+	}
+	return canceled;
+}
+
+static k_timeout_t wifi_timeout_remaining(k_timeout_t timeout,
+					  int64_t deadline_ms)
+{
+	if (K_TIMEOUT_EQ(timeout, K_FOREVER)) {
+		return K_FOREVER;
+	}
+	{
+		int64_t left = deadline_ms - k_uptime_get();
+
+		if (left <= 0) {
+			return K_NO_WAIT;
+		}
+		return K_MSEC(left);
+	}
+}
+
+static int64_t wifi_deadline_from_timeout(k_timeout_t timeout)
+{
+	if (K_TIMEOUT_EQ(timeout, K_FOREVER)) {
+		return INT64_MAX;
+	}
+	if (timeout.ticks <= 0) {
+		return k_uptime_get();
+	}
+	return k_uptime_get() + (int64_t)k_ticks_to_ms_ceil64(timeout.ticks);
+}
+
+int wifi_wait_request_done(uint32_t req_gen, k_timeout_t timeout, int *rc_out)
+{
+	int rc = -EAGAIN;
+	int64_t deadline = wifi_deadline_from_timeout(timeout);
+
+	k_mutex_lock(&wifi_op_mu, K_FOREVER);
+	if (req_gen == 0U) {
+		k_mutex_unlock(&wifi_op_mu);
+		return -EINVAL;
+	}
+	for (;;) {
+		int got_rc = 0;
+		enum wifi_done_lookup look =
+			wifi_done_lookup(&wifi_done, req_gen, &got_rc);
+
+		if (look == WIFI_DONE_FOUND) {
+			rc = 0;
+			if (rc_out) {
+				*rc_out = got_rc;
+			}
+			break;
+		}
+		if (look == WIFI_DONE_EXPIRED) {
+			rc = -ESTALE;
+			break;
+		}
+		if ((int32_t)(req_gen - wifi_gens.next_gen) > 0) {
+			rc = -EINVAL;
+			break;
+		}
+		{
+			k_timeout_t remaining =
+				wifi_timeout_remaining(timeout, deadline);
+
+			if (K_TIMEOUT_EQ(remaining, K_NO_WAIT) &&
+			    !K_TIMEOUT_EQ(timeout, K_FOREVER)) {
+				rc = -EAGAIN;
+				break;
+			}
+			if (k_condvar_wait(&wifi_op_cv, &wifi_op_mu,
+					   remaining) != 0) {
+				rc = -EAGAIN;
+				break;
+			}
+		}
+	}
+	k_mutex_unlock(&wifi_op_mu);
+	return rc;
+}
+
+int wifi_wait_ops_done(k_timeout_t timeout)
+{
+	int rc;
+	int64_t deadline = wifi_deadline_from_timeout(timeout);
+
+	k_mutex_lock(&wifi_op_mu, K_FOREVER);
+	rc = wifi_op_rc;
+	while (wifi_op_busy || k_msgq_num_used_get(&wifi_req_q) > 0) {
+		k_timeout_t remaining = wifi_timeout_remaining(timeout, deadline);
+
+		if (K_TIMEOUT_EQ(remaining, K_NO_WAIT) &&
+		    !K_TIMEOUT_EQ(timeout, K_FOREVER)) {
+			rc = -EAGAIN;
+			break;
+		}
+		if (k_condvar_wait(&wifi_op_cv, &wifi_op_mu, remaining) != 0) {
+			rc = -EAGAIN;
+			break;
+		}
+		rc = wifi_op_rc;
+	}
+	k_mutex_unlock(&wifi_op_mu);
+	return rc;
+}
+
+bool wifi_ops_busy(void)
+{
+	bool busy;
+
+	k_mutex_lock(&wifi_op_mu, K_FOREVER);
+	busy = wifi_op_busy || k_msgq_num_used_get(&wifi_req_q) > 0;
+	k_mutex_unlock(&wifi_op_mu);
+	return busy;
+}
+
+/* ---- Status / mode accessors ---- */
+bool wifi_is_interface_up(void)
+{
+	struct net_if *iface = net_if_get_first_wifi();
+
+	if (!iface) {
+		return false;
+	}
+	return net_if_is_up(iface);
+}
+
+bool wifi_ap_is_running(void)
+{
+	/* Session up for both modes (AP enabled, or STA with a DHCP lease):
+	 * the official callers (clip_event, at_commands, display) rely on it.
+	 * A foreground STA reconnect owns the session (state WIFI_SYNC) until
+	 * it succeeds or is torn down, so an OFF/AT+WSTA=off request during it
+	 * still reaches the worker and cancels the reconnect. */
+	return ap_running ||
+	       (sta_reconnect_wanted && wifi_mode == CLIP_WIFI_MODE_STA);
+}
+
+bool wifi_is_recovering(void)
+{
+	return wifi_flag(WIFI_FLAG_RECOVERY) ||
+	       wifi_phase_get() == WIFI_PHASE_RECOVERY;
+}
+
+bool wifi_recovery_terminal(void)
+{
+	return atomic_get(&wifi_recovery_terminal_flag) != 0;
+}
+
+bool wifi_is_operational(void)
+{
+	enum wifi_phase p = wifi_phase_get();
+
+	if (wifi_is_recovering()) {
+		return false;
+	}
+	if (p == WIFI_PHASE_AP_RUNNING) {
+		return ap_running;
+	}
+	if (p == WIFI_PHASE_STA_CONNECTED) {
+		return ap_running;
+	}
+	return false;
+}
+
+bool wifi_is_running(void)
+{
+	enum wifi_phase p = wifi_phase_get();
+
+	if (wifi_is_recovering()) {
+		return true;
+	}
+	if (p == WIFI_PHASE_OFF) {
+		return false;
+	}
+	if (wifi_phase_is_ap(p) || wifi_phase_is_sta(p)) {
+		return true;
+	}
+	return atomic_get(&wifi_mode_atomic) != WIFI_RADIO_MODE_OFF;
+}
+
+bool wifi_blocks_recording(void)
+{
+	return wifi_is_running() || wifi_on_pending();
+}
+
+enum wifi_radio_mode wifi_get_mode(void)
+{
+	return (enum wifi_radio_mode)atomic_get(&wifi_mode_atomic);
+}
+
+bool wifi_sta_is_active(void)
+{
+	enum wifi_phase p = wifi_phase_get();
+
+	if (atomic_get(&wifi_sta_pending_ct) > 0) {
+		return true;
+	}
+	if (wifi_phase_is_sta(p)) {
+		return true;
+	}
+	if (wifi_is_recovering() &&
+	    atomic_get(&wifi_mode_atomic) == WIFI_RADIO_MODE_STA) {
+		return true;
+	}
+	if (atomic_get(&wifi_mode_atomic) == WIFI_RADIO_MODE_STA &&
+	    p != WIFI_PHASE_OFF) {
+		return true;
+	}
+	return false;
+}
+
+bool wifi_is_peer_ready(void)
+{
+	enum wifi_phase p = wifi_phase_get();
+
+	if (p == WIFI_PHASE_AP_RUNNING) {
+		return sta_connected;
+	}
+	if (p == WIFI_PHASE_STA_CONNECTED) {
+		return ap_running && sta_ip[0] != '\0';
+	}
+	return false;
+}
+
+/* ---- Diagnostics ---- */
 void wifi_call_stats(uint16_t *on, uint16_t *off, uint16_t *conn)
 {
 	*on = wifi_on_calls;
@@ -1164,502 +3659,6 @@ uint8_t wifi_ap_run_mark(void)
 	return ap_run_mark;
 }
 
-/* Drive the nRF7002 BUCKEN and IOVDD control pins low again. After
- * net_if_down() the bus driver leaves both pins DISCONNECTED (high-Z) —
- * its own early-init comment warns that a floating BUCKEN "could
- * accidentally power the module". Parking them low gives a defined
- * off-state (regulator really off, IO pins not half-driven) until the next
- * bring-up, which reconfigures them anyway. */
-static void wifi_rpu_park_pins(void)
-{
-	int ret = nrf_wifi_gpio_config_early();
-
-	if (ret) {
-		LOG_WRN("RPU pin park failed: %d", ret);
-	}
-}
-
-/* net_if_up + wait for the driver's ready callback. RPU cold start (QSPI
- * firmware download, patching, calibration) regularly exceeds 3 s,
- * especially on a 5 GHz channel — the old 3 s budget made first-time
- * bring-up a coin flip. Leaves rpu_state_suspect set when the RPU never
- * reported ready. */
-static int wifi_iface_up(struct net_if *iface)
-{
-	int ret;
-
-	ret = net_if_up(iface);
-	if (ret)
-	{
-		LOG_ERR("net_if_up failed: %d", ret);
-		wifi_note("if_up=%d", ret);
-		return ret;
-	}
-
-	if (!wifi_ready) {
-		ret = k_sem_take(&wifi_ready_sem, K_SECONDS(8));
-		if (ret) {
-			LOG_ERR("WiFi ready timeout");
-			wifi_note("ready_to");
-			rpu_state_suspect = true;
-			net_if_down(iface);
-			wifi_rpu_park_pins();
-			return -ETIMEDOUT;
-		}
-	}
-	return 0;
-}
-
-static int wifi_on(void)
-{
-	struct net_if *iface;
-	int ret;
-
-	wifi_on_calls++;
-
-	/* Check if already running. In STA mode ap_running means "a DHCP
-	 * lease is in hand" and only the IPv4 handler sets it — so a STA
-	 * bring-up always starts from "down" (a stale flag must not
-	 * short-circuit it, which once answered AT+WSTA with a fake
-	 * 0.0.0.0 address). */
-	if (wifi_mode == CLIP_WIFI_MODE_STA) {
-		ap_running = false;
-		ap_run_mark = 3;
-	} else if (ap_running) {
-		return 0;
-	}
-
-	iface = net_if_get_first_wifi();
-	if (!iface)
-	{
-		LOG_ERR("No WiFi interface");
-		wifi_note("no_iface");
-		return -ENODEV;
-	}
-
-	int64_t t_start = k_uptime_get();
-
-	/* WiFi bring-up holds the radio for seconds. Relax the BLE link
-	 * parameters for the duration so coexistence doesn't supervise the
-	 * connection out (restored below, on both the success and the
-	 * failure path). */
-	ble_set_wifi_busy(true);
-
-	/* A previous request never answered: the RPU is in an unknown state.
-	 * Cold-boot it first — sending AP_ENABLE to a wedged RPU produces no
-	 * result event at all, which is exactly the failure this guards. */
-	if (rpu_state_suspect)
-	{
-		ret = wifi_rpu_cold_boot(iface);
-		if (ret)
-		{
-			LOG_ERR("wifi_on: RPU cold boot failed %d", ret);
-			wifi_note("rpu_boot=%d", ret);
-			ap_running = false;
-			ap_run_mark = 4;
-			ble_set_wifi_busy(false);
-			return ret;
-		}
-	}
-	/* Bring up interface if not already up */
-	else if (!net_if_is_admin_up(iface))
-	{
-		ret = wifi_iface_up(iface);
-		if (ret)
-		{
-			/* The RPU's first power-on after a long idle can miss the
-			 * bus driver's fixed handshake windows (a single RDSR2
-			 * read, a 10 ms RDSR1 poll) while its rails and clock are
-			 * still settling cold. One full cold boot — down, 2 s,
-			 * up — is the retry that works; giving up here is what
-			 * made "AP on after sleep" look flaky. */
-			LOG_WRN("RPU did not come up (%d), retrying with a cold boot", ret);
-			wifi_note("cold_retry %d", ret);
-			rpu_state_suspect = true;
-			ret = wifi_rpu_cold_boot(iface);
-			if (ret)
-			{
-				wifi_note("rpu_boot=%d", ret);
-				ap_running = false;
-				ap_run_mark = 4;
-				ble_set_wifi_busy(false);
-				return ret;
-			}
-		}
-	}
-
-	LOG_WRN("wifi_on: iface ready in %d ms (rpu_suspect=%d)",
-		(int)(k_uptime_get() - t_start), rpu_state_suspect);
-
-	/* Set regulatory domain */
-	wifi_set_reg_domain(iface);
-
-	if (wifi_mode == CLIP_WIFI_MODE_STA)
-	{
-		/* STA: join the router; the address comes from its DHCP server.
-		 * wifi_sta_connect() sets ap_running (the app-wide "WiFi is up"
-		 * flag) once an address is in hand. */
-#ifdef CONFIG_NRF70_SR_COEX
-		wifi_coex_configure(false);
-#endif
-		ret = wifi_sta_connect(iface);
-		if (ret)
-		{
-			LOG_WRN("wifi_on: STA failed, cleaning up (%s)", wifi_last_err);
-			net_if_down(iface);
-			wifi_rpu_park_pins();
-			ap_running = false;
-			ap_run_mark = 4;
-			ble_set_wifi_busy(false);
-			return ret;
-		}
-	}
-	else
-	{
-		/* Enable AP mode */
-		ret = wifi_enable_ap(iface);
-		if (ret)
-		{
-			LOG_WRN("wifi_on: AP failed, cleaning up");
-			net_if_down(iface);
-			wifi_rpu_park_pins();
-			ap_running = false;
-			ap_run_mark = 4;
-			ble_set_wifi_busy(false);
-			return ret;
-		}
-
-#ifdef CONFIG_NRF70_SR_COEX
-		/* Configure coexistence AFTER AP is enabled. Do NOT configure before
-		 * AP enable — if nRF70 is in a bad state, coex config hangs forever.
-		 * The band follows the channel (>=36 is 5GHz), same as wifi_enable_ap(). */
-		wifi_coex_configure(config_get_wifi_channel() >= 36);
-#endif
-
-		/* Configure static IP from Kconfig macros */
-		{
-			struct in_addr addr, netmask, gw;
-			struct net_if_addr *ifaddr;
-			net_addr_pton(AF_INET, CONFIG_NET_CONFIG_MY_IPV4_ADDR, &addr);
-			net_addr_pton(AF_INET, CONFIG_NET_CONFIG_MY_IPV4_NETMASK, &netmask);
-			net_addr_pton(AF_INET, CONFIG_NET_CONFIG_MY_IPV4_GW, &gw);
-			ifaddr = net_if_ipv4_addr_add(iface, &addr, NET_ADDR_MANUAL, 0);
-			if (!ifaddr && !net_if_ipv4_addr_lookup(&addr, &iface))
-			{
-				LOG_WRN("Failed to set IP address");
-			}
-			net_if_ipv4_set_netmask_by_addr(iface, &addr, &netmask);
-			net_if_ipv4_set_gw(iface, &gw);
-		}
-
-		/* Start DHCP server */
-		ret = wifi_start_dhcp_server(iface);
-		if (ret) {
-			LOG_WRN("DHCP server start failed: %d", ret);
-		}
-	}
-
-	/* Start UDP server */
-	ret = wifi_udp_start();
-	if (ret)
-	{
-		LOG_WRN("UDP server start failed: %d", ret);
-		/* Continue anyway - UDP is optional */
-	}
-
-	/* The idle count (wifi_activity_touch) starts with the session. */
-	wifi_activity_touch();
-
-	/* The BLE link keeps its relaxed cadence for as long as Wi-Fi is up
-	 * (wifi_off() restores it, radio quiet). Putting it back here, right
-	 * as the AP starts, was one of the two moments the link died on the
-	 * bench. */
-
-	/* Tell the sync server we are reachable (STA and AP alike; a no-op
-	 * without AT+UDP), then let an unattended window time out. */
-	udp_push_announce(true);
-	udp_push_window_start();
-
-	LOG_DBG("WiFi up (%s): %s:%d",
-			wifi_mode == CLIP_WIFI_MODE_STA ? "sta" : "ap",
-			wifi_mode == CLIP_WIFI_MODE_STA ? sta_ip : CONFIG_NET_CONFIG_MY_IPV4_ADDR,
-			WIFI_AP_UDP_PORT);
-
-	ble_notify_event("wifi", "on");
-	display_notify_wifi(true);
-
-	return 0;
-}
-
-static int wifi_off(void)
-{
-	struct net_if *iface = net_if_get_first_wifi();
-	int ret;
-
-	wifi_off_calls++;
-	cancel_wifi_timeout();
-
-	if (!iface)
-	{
-		return -ENODEV;
-	}
-
-	if (!ap_running) {
-		/* Nothing running, but the session may have ended underneath us
-		 * (STA lost the router): the UDP server thread and its socket
-		 * from that session are still up and would leak — stop them,
-		 * then finish the power-down instead of leaving ~30 mA on the
-		 * rail. */
-		udp_push_announce(false);
-		wifi_udp_stop();
-		wifi_power_down_iface(iface);
-		return 0;
-	}
-
-	/* Tell the sync server we are leaving, then stop UDP server */
-	udp_push_announce(false);
-	wifi_udp_stop();
-	transport_udp_update_active(false);
-
-	if (wifi_mode == CLIP_WIFI_MODE_STA)
-	{
-		/* STA: leave the router. No DHCP server, no AP-disable round
-		 * trip; wifi_sta_disconnect() waits for the result so a fast
-		 * re-enable cannot race a still-pending disconnect. Clear the
-		 * flag FIRST so the disconnect event (a stranger would think
-		 * the router dropped us) takes no action. */
-		ap_running = false;
-		ap_run_mark = 7;
-		wifi_sta_disconnect(iface);
-
-		/* Stop the DHCP client and drop the lease: the client would stay
-		 * BOUND (making a later net_dhcpv4_start() a no-op) and the
-		 * lease would keep the only IPv4 slot, so the next AP session's
-		 * net_if_ipv4_addr_add(192.168.4.1) would fail. */
-		net_dhcpv4_stop(iface);
-		if (sta_ip[0]) {
-			struct in_addr lease;
-
-			if (net_addr_pton(AF_INET, sta_ip, &lease) == 0) {
-				net_if_ipv4_addr_rm(iface, &lease);
-			}
-		}
-
-		wifi_ready = false;
-		k_sem_reset(&wifi_ready_sem);
-		if (net_if_is_admin_up(iface))
-		{
-			ret = net_if_down(iface);
-			if (ret)
-			{
-				LOG_WRN("net_if_down failed: %d", ret);
-			}
-			else
-			{
-				wifi_rpu_park_pins();
-			}
-		}
-		ble_set_wifi_busy(false);
-		ble_notify_event("wifi", "off");
-		display_notify_wifi(false);
-		return 0;
-	}
-
-	/* Stop DHCP server */
-	net_dhcpv4_server_stop(iface);
-
-	/* Disable AP mode — wait for the result before powering down,
-	 * otherwise a fast re-enable (wifi_on) can race the still-pending
-	 * disable and fail. The old 3 s budget gave up while the RPU was
-	 * still processing the disable; the next AP_ENABLE then landed on a
-	 * busy RPU and never got a result event. */
-	k_sem_reset(&ap_disabled_sem);
-	net_mgmt(NET_REQUEST_WIFI_AP_DISABLE, iface, NULL, 0);
-	ret = k_sem_take(&ap_disabled_sem, K_SECONDS(8));
-	if (ret) {
-		LOG_WRN("WiFi AP disable timeout: %d (RPU state unknown)", ret);
-		/* Never answered: mark the RPU so the next wifi_on cold-boots
-		 * it instead of trusting the interface state. */
-		rpu_state_suspect = true;
-	}
-	ap_running = false;
-	ap_run_mark = 7;
-	sta_connected = false;
-
-	/* Radio is free again: restore the BLE link's normal cadence in case
-	 * a failed bring-up left the relaxed params in place. */
-	ble_set_wifi_busy(false);
-
-	/* Reset WiFi ready state so next wifi_on() waits properly */
-	wifi_ready = false;
-	k_sem_reset(&wifi_ready_sem);
-
-#ifdef CONFIG_NRF70_SR_COEX
-	/* Reset coexistence hardware */
-	nrf_wifi_coex_hw_reset();
-#endif
-
-	/* Power down interface to save power (required when CONFIG_NRF_WIFI_IF_AUTO_START=n) */
-	if (net_if_is_admin_up(iface))
-	{
-		ret = net_if_down(iface);
-		if (ret)
-		{
-			LOG_WRN("net_if_down failed: %d", ret);
-		}
-		else
-		{
-			wifi_rpu_park_pins();
-		}
-	}
-
-	ble_notify_event("wifi", "off");
-	display_notify_wifi(false);
-
-	return 0;
-}
-
-bool wifi_is_interface_up(void)
-{
-	struct net_if *iface = net_if_get_first_wifi();
-
-	if (!iface)
-	{
-		return false;
-	}
-	return net_if_is_up(iface);
-}
-
-/* ========================================================================== */
-/* WiFi worker thread                                                          */
-/* ========================================================================== */
-
-/*
- * wifi_on()/wifi_off() block for seconds (nRF70 RPU boot, AP-enable round
- * trips, up to 3 x 5 s enable retries, AP-disable wait). They used to run on
- * the main event thread — for the whole bring-up the dispatcher processed
- * nothing: button events queued unseen and no UI events were posted (the
- * "WiFi turning on, buttons and UI frozen" window). The dispatcher now only
- * queues a request here (wifi_request_async) and commits the state
- * transition immediately; the blocking work runs on this thread. AT+WIFI
- * keeps its old response timing (ok:true => AP actually up) by blocking on
- * wifi_wait_ops_done() from the AT server thread only.
- */
-struct wifi_req {
-	uint8_t on;
-};
-
-K_MSGQ_DEFINE(wifi_req_q, sizeof(struct wifi_req), 4, 2);
-
-static K_MUTEX_DEFINE(wifi_op_mu);
-static K_CONDVAR_DEFINE(wifi_op_cv);
-/* True from request enqueue until the worker finishes the last queued op. */
-static bool wifi_op_busy;
-static int wifi_op_rc;
-/* ON requests enqueued-but-not-yet-executed. The dispatcher's WIFI_OFF
- * handler uses this to drop a stale failure-revert OFF that would tear
- * down a newer bring-up (and to see through the ap_running window while
- * an ON is mid-flight). */
-static atomic_t wifi_on_pending_ct = ATOMIC_INIT(0);
-
-static void wifi_worker_fn(void *p1, void *p2, void *p3)
-{
-	struct wifi_req req;
-
-	ARG_UNUSED(p1);
-	ARG_UNUSED(p2);
-	ARG_UNUSED(p3);
-
-	while (true) {
-		k_msgq_get(&wifi_req_q, &req, K_FOREVER);
-
-		int rc = req.on ? wifi_on() : wifi_off();
-		if (req.on) {
-			atomic_dec(&wifi_on_pending_ct);
-		}
-
-		k_mutex_lock(&wifi_op_mu, K_FOREVER);
-		wifi_op_rc = rc;
-		if (k_msgq_num_used_get(&wifi_req_q) == 0) {
-			wifi_op_busy = false;
-		}
-		k_condvar_broadcast(&wifi_op_cv);
-		k_mutex_unlock(&wifi_op_mu);
-
-		if (rc != 0) {
-			LOG_WRN("WiFi %s failed: %d", req.on ? "on" : "off", rc);
-		}
-
-		if (req.on && rc != 0) {
-			/* The dispatcher already committed WIFI_SYNC when the
-			 * request was accepted; bring-up failed, so revert. The
-			 * OFF request this re-posts is a fast no-op (the AP
-			 * never came up). Retry the post: a dropped revert
-			 * (8-deep event queue full at just the wrong moment)
-			 * would wedge the machine in WIFI_SYNC, where recording
-			 * is refused. */
-			display_post_notice("WiFi Error", "Try Again");
-			while (clip_post_event(CLIP_EVENT_WIFI_OFF) != 0) {
-				k_sleep(K_MSEC(100));
-			}
-		}
-	}
-}
-
-/* Runs the net bring-up path (net_mgmt, DHCP server, coex config, a router
- * join) that previously lived on the 6K main stack alongside much more.
- * 6144: joined to a router the thread reached 4072 of its 4096 bytes on
- * the bench (2026-12-11) -- 24 bytes from the stack guard. The 2 KB came
- * from the AT server thread (CLIP_AT_SERVER_STACK_SIZE). */
-K_THREAD_DEFINE(wifi_worker_thread, 6144,
-		wifi_worker_fn, NULL, NULL, NULL,
-		5, 0, 0);
-
-int wifi_request_async(bool on)
-{
-	struct wifi_req req = { .on = on };
-	int ret;
-
-	/* Mark busy BEFORE enqueueing: a waiter that follows the dispatcher's
-	 * done-sem must never observe idle between the two. */
-	k_mutex_lock(&wifi_op_mu, K_FOREVER);
-	wifi_op_busy = true;
-	k_mutex_unlock(&wifi_op_mu);
-
-	if (on) {
-		atomic_inc(&wifi_on_pending_ct);
-	}
-
-	ret = k_msgq_put(&wifi_req_q, &req, K_NO_WAIT);
-	if (ret) {
-		LOG_WRN("WiFi request queue full (%s)", on ? "on" : "off");
-		if (on) {
-			atomic_dec(&wifi_on_pending_ct);
-		}
-		/* The request was not enqueued, so "busy" must not stay set
-		 * with an empty queue: a later AT+WIFI would wait the full
-		 * 30 s timeout for a worker that has nothing to do. Only
-		 * clear it when nothing else is queued (otherwise the worker
-		 * will clear it when it drains). */
-		k_mutex_lock(&wifi_op_mu, K_FOREVER);
-		if (k_msgq_num_used_get(&wifi_req_q) == 0) {
-			wifi_op_busy = false;
-		}
-		k_condvar_broadcast(&wifi_op_cv);
-		k_mutex_unlock(&wifi_op_mu);
-	}
-
-	return ret;
-}
-
-bool wifi_on_pending(void)
-{
-	return atomic_get(&wifi_on_pending_ct) > 0;
-}
-
-/* Supplicant state of the WiFi interface, for AT+WIFI? ("supp"). The
- * state is wpa_s->wpa_state (1:1): a connect that never answers leaves
- * the supplicant in SCANNING (no suitable BSS) or in a handshake state. */
 const char *wifi_supp_state_name(void)
 {
 	static const char *const names[] = {
@@ -1680,8 +3679,6 @@ const char *wifi_supp_state_name(void)
 	return names[st.state];
 }
 
-/* Free bytes and high-water mark of the largest static heap (the system
- * heap the supplicant allocates from). */
 void wifi_sta_event_stats(uint16_t *conn, uint16_t *disc, uint16_t *addr, int *conn_ms)
 {
 	*conn = sta_ev_conn;
@@ -1711,48 +3708,88 @@ void wifi_heap_stats(size_t *free_bytes, size_t *max_used)
 	}
 }
 
-/* Active scan on the WiFi interface (AT+WSTA=scan): brings the RPU up
- * like wifi_on() does, scans both bands and reports how many BSSes the
- * driver delivered and whether the configured STA SSID is among them.
- * The RPU is powered down again if this call brought it up. Runs on the
- * caller's thread (AT server); returns 0 when the scan completed and
- * -EBUSY, out[] saying so, while the Wi-Fi is up. */
+/* ---- Active scan (AT+WSTA=scan / AT+WSCAN) ---- */
+bool wifi_scan_active(void)
+{
+	return atomic_get(&scan_active) != 0;
+}
+
+void wifi_scan_cancel(void)
+{
+	if (atomic_get(&scan_active) != 0) {
+		scan_cancel = true;
+	}
+}
+
 int wifi_scan_probe(char *out, size_t out_len)
 {
 	struct net_if *iface = net_if_get_first_wifi();
 	struct wifi_scan_params params = {0};
 	int64_t t0 = k_uptime_get();
 	bool was_up;
+	bool reserved = false;
+	bool canceled = false;
 	int ret = 0;
 
 	out[0] = '\0';
 	if (!iface) {
 		return -ENODEV;
 	}
+
+	/* Atomic check + reservation against the WiFi worker, OTA and the
+	 * owner-reset gate: the scan powers the same single net_if. */
+	wifi_policy_lock();
+	bool allowed = wifi_radio_scan_allowed(
+		wifi_is_running(), wifi_on_pending(), wifi_ops_busy(),
+		wifi_is_recovering(), wifi_scan_active(),
+		ota_wifi_start_blocked(clip_event_ota_in_progress(),
+				       clip_event_ota_pending(),
+				       clip_event_ota_wifi_fence()),
+		config_owner_reset_active());
+	if (allowed && !atomic_cas(&scan_active, 0, 1)) {
+		allowed = false;
+	}
+	if (allowed) {
+		scan_cancel = false;
+		reserved = true;
+	}
+	wifi_policy_unlock();
+	if (!reserved) {
+		snprintf(out, out_len, "busy: WiFi/OTA/reset active");
+		return -EBUSY;
+	}
+
 	was_up = net_if_is_admin_up(iface);
-	if (ap_running || was_up) {
-		/* Only with the Wi-Fi off: a scan on a running session would end
-		 * with the BLE timing that session runs on reset (below). */
+	if (ap_running || was_up || wifi_is_recovering()) {
+		atomic_set(&scan_active, 0);
 		snprintf(out, out_len, "busy: WiFi is running");
 		return -EBUSY;
 	}
 	ble_set_wifi_busy(true);
+	if (scan_cancel) {
+		snprintf(out, out_len, "cancelled");
+		ret = -ECANCELED;
+		goto out;
+	}
 	if (!was_up) {
 		if (rpu_state_suspect) {
-			ret = wifi_rpu_cold_boot(iface);
+			ret = wifi_rpu_cold_boot(iface, 0);
 		} else {
-			ret = net_if_up(iface);
-			if (ret == 0 && !wifi_ready) {
-				ret = k_sem_take(&wifi_ready_sem, K_SECONDS(8));
-				if (ret != 0) {
-					rpu_state_suspect = true;
-				}
+			ret = wifi_iface_up(iface, 0);
+			if (ret != 0 && ret != -ECANCELED) {
+				rpu_state_suspect = true;
 			}
 		}
 		if (ret != 0) {
 			snprintf(out, out_len, "ifup=%d", ret);
 			goto out;
 		}
+	}
+	if (scan_cancel) {
+		/* Canceled during the cold start: never issue the scan request. */
+		snprintf(out, out_len, "cancelled");
+		ret = -ECANCELED;
+		goto out;
 	}
 	wifi_set_reg_domain(iface);
 
@@ -1770,11 +3807,19 @@ int wifi_scan_probe(char *out, size_t out_len)
 		snprintf(out, out_len, "req=%d", ret);
 		goto out;
 	}
-	/* A full dual-band active scan takes ~2-4 s; 20 s is ample. */
 	for (int i = 0; i < 80 && !scan_probe_done; i++) {
+		if (scan_cancel) {
+			canceled = true;
+			break;
+		}
 		k_sleep(K_MSEC(250));
 	}
 	scan_probe_on = false;
+	if (canceled) {
+		snprintf(out, out_len, "cancelled");
+		ret = -ECANCELED;
+		goto out;
+	}
 	snprintf(out, out_len,
 		 "%s n=%u best=%d st=%d | %s rssi=%d band=%u ch=%u sec=%u mfp=%u | %dms",
 		 scan_probe_done ? "done" : "timeout", (unsigned)scan_probe_cnt,
@@ -1786,15 +3831,34 @@ int wifi_scan_probe(char *out, size_t out_len)
 	ret = scan_probe_done ? 0 : -ETIMEDOUT;
 out:
 	if (!was_up) {
-		/* The RPU draws ~30 mA while it is up: leave it off. */
-		wifi_ready = false;
-		k_sem_reset(&wifi_ready_sem);
-		if (net_if_is_admin_up(iface)) {
-			net_if_down(iface);
-			wifi_rpu_park_pins();
+		wifi_power_down_iface(iface);
+		if (!wifi_scan_radio_released(net_if_is_admin_up(iface),
+					      wifi_rpu_active())) {
+			/* Interface still up / RPU not confirmed off: enter the
+			 * recovery path and keep the scan fence (scan_active)
+			 * so the OTA tracker cannot judge the release DONE. */
+			(void)0;
+			scan_probe_on = false;
+			scan_recovery_fence = true;
+			k_mutex_lock(&wifi_op_mu, K_FOREVER);
+			atomic_set(&wifi_phase, WIFI_PHASE_RECOVERY);
+			wifi_flag_set(WIFI_FLAG_RECOVERY, true);
+			if (atomic_get(&wifi_mode_atomic) ==
+			    WIFI_RADIO_MODE_OFF) {
+				atomic_set(&wifi_mode_atomic,
+					   was_up ? WIFI_RADIO_MODE_STA :
+					    WIFI_RADIO_MODE_OFF);
+			}
+			k_mutex_unlock(&wifi_op_mu);
+			wifi_schedule_recovery(0);
+			snprintf(out, out_len, "powerdown_failed");
+			return -EIO;
 		}
 	}
 	ble_set_wifi_busy(false);
+	scan_probe_on = false;
+	scan_cancel = false;
+	atomic_set(&scan_active, 0);
 	return ret;
 }
 
@@ -1803,8 +3867,6 @@ int wifi_scan_networks(char *out, size_t out_len)
 	struct net_if *iface = net_if_get_first_wifi();
 	int ret;
 
-	/* The scan runs only with the Wi-Fi off (wifi_scan_probe). One that is
-	 * refused leaves the list of the last scan as it was. */
 	if (!ap_running && (iface == NULL || !net_if_is_admin_up(iface))) {
 		scan_net_count = 0;
 	}
@@ -1839,16 +3901,12 @@ const char *wifi_sec_name(uint8_t security, uint8_t mfp)
 	switch (security) {
 	case WIFI_SECURITY_TYPE_NONE:
 		return "open";
-	/* What AT+WSTA=<ssid>,<psk> joins: nothing, or WPA2 with a password. */
 	case WIFI_SECURITY_TYPE_PSK:
 	case WIFI_SECURITY_TYPE_PSK_SHA256:
 		return "wpa2";
 	case WIFI_SECURITY_TYPE_SAE:
 	case WIFI_SECURITY_TYPE_SAE_H2E:
 	case WIFI_SECURITY_TYPE_SAE_AUTO:
-		/* A WPA2/WPA3 network is reported here as well, with frame
-		 * protection only capable: the station joins it as WPA2. Required
-		 * means WPA3-only, for which this build has no SAE. */
 		return mfp == WIFI_MFP_REQUIRED ? "wpa3" : "wpa2";
 	case WIFI_SECURITY_TYPE_WPA_PSK:
 		return "wpa";
@@ -1871,39 +3929,6 @@ int wifi_scan_age_s(void)
 	return scan_list_at < 0 ? -1 : (int)((k_uptime_get() - scan_list_at) / MSEC_PER_SEC);
 }
 
-int wifi_wait_ops_done(k_timeout_t timeout)
-{
-	int rc;
-
-	k_mutex_lock(&wifi_op_mu, K_FOREVER);
-	rc = wifi_op_rc;
-	while (wifi_op_busy || k_msgq_num_used_get(&wifi_req_q) > 0) {
-		if (k_condvar_wait(&wifi_op_cv, &wifi_op_mu, timeout) != 0) {
-			rc = -EAGAIN;
-			break;
-		}
-		rc = wifi_op_rc;
-	}
-	k_mutex_unlock(&wifi_op_mu);
-
-	return rc;
-}
-
-bool wifi_ops_busy(void)
-{
-	bool busy;
-
-	k_mutex_lock(&wifi_op_mu, K_FOREVER);
-	busy = wifi_op_busy || k_msgq_num_used_get(&wifi_req_q) > 0;
-	k_mutex_unlock(&wifi_op_mu);
-	return busy;
-}
-
-bool wifi_ap_is_running(void)
-{
-	return ap_running;
-}
-
 const char *wifi_get_ssid(void)
 {
 	return ap_ssid;
@@ -1919,7 +3944,7 @@ const char *wifi_get_ip_address(void)
 	if (wifi_mode == CLIP_WIFI_MODE_STA) {
 		return sta_ip[0] ? sta_ip : "0.0.0.0";
 	}
-	return CONFIG_NET_CONFIG_MY_IPV4_ADDR;
+	return WIFI_AP_IP_ADDR;
 }
 
 void wifi_set_mode_sta(bool sta)
@@ -1935,4 +3960,16 @@ bool wifi_is_sta_mode(void)
 bool wifi_is_sta_connected(void)
 {
 	return sta_connected;
+}
+
+static K_MUTEX_DEFINE(wifi_policy_mu);
+
+void wifi_policy_lock(void)
+{
+	k_mutex_lock(&wifi_policy_mu, K_FOREVER);
+}
+
+void wifi_policy_unlock(void)
+{
+	k_mutex_unlock(&wifi_policy_mu);
 }

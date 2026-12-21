@@ -67,6 +67,18 @@ int transfer_init(void);
  */
 int transfer_start(const char *session_id, const char *filename, struct transport *tp);
 
+/* Called after every validation/state commit but BEFORE the transfer
+ * thread is triggered: the AT layer commits the UDP stream source here so
+ * a failed DOWNLOAD never retargets anything. Returning nonzero aborts the
+ * start and rolls the transfer state back to IDLE. */
+typedef int (*transfer_start_commit_fn)(void *arg);
+int transfer_start_ex(const char *session_id, const char *filename,
+                      struct transport *tp, transfer_start_commit_fn cb,
+                      void *cb_arg);
+int transfer_resume_from_ex(const char *session_id, const char *start_file,
+                            struct transport *tp,
+                            transfer_start_commit_fn cb, void *cb_arg);
+
 /**
  * @brief Resume transfer starting from a specific file
  *
@@ -101,6 +113,57 @@ int transfer_get_progress(struct transfer_info *info);
  * @return true if transferring, false otherwise
  */
 bool transfer_is_active(void);
+
+/* True only when the active transfer is sending over UDP (used to scope the
+ * UDP reconfigure pause to UDP flows; a BLE transfer is unaffected). */
+bool transfer_udp_active(void);
+
+/**
+ * @brief True while a transfer owns the SD/transport (active or winding down)
+ */
+bool transfer_is_busy(void);
+
+/**
+ * @brief Monotonic transfer-instance generation (0 before any transfer)
+ */
+uint32_t transfer_get_generation(void);
+
+/**
+ * @brief True when a stream bound to @p transfer_gen may still send
+ *
+ * A file stream is valid while its transfer generation matches the current
+ * instance AND that instance is active (TRANSMITTING/PAUSED) or winding down
+ * (COMPLETED/ERROR, so the final TRANSFER_DONE/error frame can leave). A
+ * cleaned-up transfer (IDLE) or a newer generation refuses the old stream.
+ * A zero generation is a non-file (RTC) stream and always returns true.
+ */
+bool transfer_stream_sendable(uint32_t transfer_gen);
+
+/**
+ * @brief Cancel the active transfer only if its generation matches
+ */
+bool transfer_cancel_if_generation(uint32_t gen);
+
+/* Independent admission-hold owners (bitmask; multiple may overlap). */
+#define TRANSFER_HOLD_WIFI_TEARDOWN   (1U << 0)
+#define TRANSFER_HOLD_WIFI_IDLE       (1U << 1)
+#define TRANSFER_HOLD_STORAGE_FORMAT  (1U << 2)
+#define TRANSFER_HOLD_PAIR_RESET      (1U << 3)
+
+/**
+ * @brief Acquire an admission hold bit for @p owner (blocks new starts)
+ */
+void transfer_acquire_hold(uint32_t owner);
+
+/**
+ * @brief Acquire an admission hold only if no transfer is in flight/active
+ */
+bool transfer_try_hold_quiescent(uint32_t owner);
+
+/**
+ * @brief Release only @p owner's admission hold bit
+ */
+void transfer_release_hold(uint32_t owner);
 
 /**
  * @brief Get current transfer state

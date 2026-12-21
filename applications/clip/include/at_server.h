@@ -40,11 +40,20 @@ struct at_cmd_ctx {
     uint8_t type;               /* Command type (SET/QUERY/EXEC) */
     const char *args;           /* Arguments string */
     uint8_t transport_type;     /* Transport type for response */
+    uint32_t udp_epoch;         /* Validated UDP request authorization epoch */
+    uint32_t udp_ip;            /* Captured UDP source IP (network order) */
+    uint16_t udp_port;          /* Captured UDP source port (network order) */
 
     /* Set by a handler whose work would cut the path its own reply takes
      * (WiFi turned off over UDP). The server sends the response first and
-     * calls this on the AT server thread right after. */
-    void (*after_reply)(void);
+     * calls this on the AT server thread right after, only when the reply
+     * was actually delivered and the owner/epoch is still valid. The handler
+     * captures its original session generation in after_wifi_gen. */
+    void (*after_reply)(const struct at_cmd_ctx *ctx);
+    uint32_t after_wifi_gen;
+    uint8_t after_kind;         /* 1 = AP off, 2 = STA off (back to AP) */
+    uint32_t owner_gen;         /* AT owner generation at dispatch */
+    uint32_t ble_conn_gen;      /* BLE link generation at submit */
 };
 
 /* AT Command Handler */
@@ -83,11 +92,37 @@ int at_server_init(void);
 int at_server_submit_cmd(const uint8_t *data, uint16_t len, uint8_t transport_type);
 
 /**
+ * @brief Submit an authorized UDP command with its source and auth epoch
+ *
+ * The item is dropped before dispatch if its authorization epoch/source is
+ * no longer valid, and the response is routed back to this exact source only.
+ *
+ * @return 0 on queue success, -EINVAL on bad input/embedded NUL, negative on
+ *         queue full
+ */
+int at_server_submit_udp_cmd(const uint8_t *data, uint16_t len, uint32_t ip,
+                             uint16_t port, uint32_t auth_epoch);
+
+/**
+ * @brief Invalidate all queued AT commands (owner/credential handoff)
+ *
+ * Bumps the owner generation so items submitted before the call are dropped
+ * before dispatch and their stale responses are not sent.
+ */
+void at_server_invalidate_pending(void);
+
+/**
  * @brief Get error message for error code
  *
  * @param err_code Error code
  * @return Error message string
  */
 const char *at_server_err_msg(uint8_t err_code);
+
+/* True when @p owner_gen is still the current AT owner generation. */
+bool at_server_is_owner(uint32_t owner_gen);
+
+/* True when raw command bytes are in the minimal reset recovery set. */
+bool at_server_is_reset_recovery_cmd(const uint8_t *data, uint16_t len);
 
 #endif /* CLIP_AT_SERVER_H */

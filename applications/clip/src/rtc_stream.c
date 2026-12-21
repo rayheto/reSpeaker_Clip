@@ -16,7 +16,7 @@
 #include "wifi.h"
 #include "clip_event.h"
 
-LOG_MODULE_REGISTER(rtc_stream, LOG_LEVEL_WRN); /* flash budget: INF kept for battery/wifi/storage/button/audio/main */
+LOG_MODULE_REGISTER(rtc_stream, LOG_LEVEL_NONE);
 
 /* One queue slot: a single encoded Opus frame (20 ms). */
 struct rtc_frame {
@@ -38,11 +38,23 @@ static atomic_t session_active;
 static atomic_t stream_active;
 static atomic_t stream_paused;
 static volatile int rtc_transport_type = TRANSPORT_TYPE_BLE;
+static K_MUTEX_DEFINE(rtc_state_mu);
+static uint32_t rtc_session_gen;
+static uint32_t disconnect_target_gen;
+static uint32_t timeout_target_gen;
 
 static char rtc_session_id[32];
 
+/* First UDP source bound to an RTC session (AT+START=RTC). DOWNLOAD must
+ * come from this exact source; another host on the AP is refused. */
+static bool rtc_udp_source_valid;
+static uint32_t rtc_udp_source_ip;
+static uint16_t rtc_udp_source_port;
+
 static struct k_work_delayable start_timeout_work;
+static struct k_work_delayable param_wait_work;
 static struct k_work disconnect_work;
+static atomic_t start_pending;
 
 /* Session statistics (logged on session end) */
 static uint32_t frames_pushed;
@@ -121,7 +133,7 @@ static void rtc_stream_thread_fn(void *p1, void *p2, void *p3)
         int ret;
 
         if (rtc_transport_type == TRANSPORT_TYPE_UDP) {
-            if (!wifi_ap_is_running() || !transport_udp_is_active()) {
+            if (!wifi_is_operational() || !transport_udp_is_active()) {
                 frames_dropped_tx++;
                 continue;
             }
@@ -147,34 +159,72 @@ static void rtc_stream_thread_fn(void *p1, void *p2, void *p3)
 /* Timeout & disconnect work                                               */
 /* ----------------------------------------------------------------------- */
 
+static void rtc_end_locked(void)
+{
+    atomic_set(&session_active, 0);
+    atomic_set(&stream_active, 0);
+    atomic_set(&stream_paused, 0);
+    atomic_set(&start_pending, 0);
+    k_work_cancel_delayable(&start_timeout_work);
+    k_work_cancel_delayable(&param_wait_work);
+    rtc_stream_flush();
+    rtc_session_id[0] = '\0';
+    rtc_udp_source_valid = false;
+    rtc_udp_source_ip = 0U;
+    rtc_udp_source_port = 0U;
+}
+
 static void start_timeout_fn(struct k_work *work)
 {
+    int tp;
+    bool ended = false;
+    uint32_t ended_gen = 0U;
+
     ARG_UNUSED(work);
 
-    if (!atomic_get(&session_active) || atomic_get(&stream_active)) {
+    k_mutex_lock(&rtc_state_mu, K_FOREVER);
+    if (atomic_get(&session_active) && !atomic_get(&stream_active) &&
+        rtc_session_gen == timeout_target_gen &&
+        timeout_target_gen != 0U) {
+        tp = rtc_transport_type;
+        ended_gen = rtc_session_gen;
+        rtc_end_locked();
+        ended = true;
+    }
+    k_mutex_unlock(&rtc_state_mu);
+    if (!ended) {
         return;
     }
-
     LOG_DBG("no DOWNLOAD within %us, ending RTC session",
             CONFIG_CLIP_RTC_START_TIMEOUT_SEC);
-    if (rtc_transport_type == TRANSPORT_TYPE_BLE) {
+    if (tp == TRANSPORT_TYPE_BLE) {
         ble_notify_event("rtc", "timeout");
     }
-    rtc_stream_session_end();
-    clip_post_event(CLIP_EVENT_STOP);
+    clip_post_stop_for(ended_gen);
 }
 
 static void disconnect_work_fn(struct k_work *work)
 {
+    bool ended = false;
+    uint32_t ended_gen = 0U;
+
     ARG_UNUSED(work);
 
-    if (!atomic_get(&session_active)) {
+    k_mutex_lock(&rtc_state_mu, K_FOREVER);
+    if (atomic_get(&session_active) && disconnect_target_gen != 0U &&
+        rtc_session_gen == disconnect_target_gen) {
+        ended_gen = rtc_session_gen;
+        rtc_end_locked();
+        ended = true;
+    }
+    k_mutex_unlock(&rtc_state_mu);
+    if (!ended) {
+        /* A late disconnect task for an older session must never end a
+         * newer RTC session. */
         return;
     }
-
     LOG_DBG("transport disconnected, ending RTC session");
-    rtc_stream_session_end();
-    clip_post_event(CLIP_EVENT_STOP);
+    clip_post_stop_for(ended_gen);
 }
 
 /* Wait for tight connection parameters to be applied before sending the
@@ -184,8 +234,6 @@ static void disconnect_work_fn(struct k_work *work)
 #define RTC_PARAM_WAIT_POLL_MS 100
 #define RTC_PARAM_WAIT_MAX_MS  5000
 
-static struct k_work_delayable param_wait_work;
-static atomic_t start_pending;
 static uint32_t param_wait_ms;
 
 static bool rtc_conn_params_tight(void)
@@ -253,6 +301,39 @@ static void param_wait_fn(struct k_work *work)
 /* Public API                                                              */
 /* ----------------------------------------------------------------------- */
 
+void rtc_stream_set_udp_source(uint32_t ip, uint16_t port)
+{
+    k_mutex_lock(&rtc_state_mu, K_FOREVER);
+    if (!atomic_get(&session_active)) {
+        rtc_udp_source_valid = (ip != 0U && port != 0U);
+        rtc_udp_source_ip = ip;
+        rtc_udp_source_port = port;
+    }
+    k_mutex_unlock(&rtc_state_mu);
+}
+
+void rtc_stream_clear_udp_source(void)
+{
+    k_mutex_lock(&rtc_state_mu, K_FOREVER);
+    if (!atomic_get(&session_active)) {
+        rtc_udp_source_valid = false;
+        rtc_udp_source_ip = 0U;
+        rtc_udp_source_port = 0U;
+    }
+    k_mutex_unlock(&rtc_state_mu);
+}
+
+bool rtc_stream_udp_source_ok(uint32_t ip, uint16_t port)
+{
+    bool ok;
+
+    k_mutex_lock(&rtc_state_mu, K_FOREVER);
+    ok = rtc_udp_source_valid && rtc_udp_source_ip == ip &&
+         rtc_udp_source_port == port;
+    k_mutex_unlock(&rtc_state_mu);
+    return ok;
+}
+
 int rtc_stream_init(void)
 {
     k_work_init_delayable(&start_timeout_work, start_timeout_fn);
@@ -276,13 +357,22 @@ int rtc_stream_init(void)
 
 int rtc_stream_session_begin(const char *session_id, int transport_type)
 {
+    uint32_t gen;
+
+    k_mutex_lock(&rtc_state_mu, K_FOREVER);
     if (atomic_get(&session_active)) {
+        k_mutex_unlock(&rtc_state_mu);
         return -EBUSY;
     }
 
     strncpy(rtc_session_id, session_id, sizeof(rtc_session_id) - 1);
     rtc_session_id[sizeof(rtc_session_id) - 1] = '\0';
     rtc_transport_type = transport_type;
+    if (transport_type != TRANSPORT_TYPE_UDP) {
+        rtc_udp_source_valid = false;
+        rtc_udp_source_ip = 0U;
+        rtc_udp_source_port = 0U;
+    }
 
     rtc_stream_flush();
     frames_pushed = 0;
@@ -292,13 +382,22 @@ int rtc_stream_session_begin(const char *session_id, int transport_type)
     atomic_set(&stream_paused, 0);
     atomic_set(&stream_active, 0);
     atomic_set(&session_active, 1);
+    rtc_session_gen++;
+    if (rtc_session_gen == 0U) {
+        rtc_session_gen = 1U;
+    }
+    timeout_target_gen = rtc_session_gen;
+    disconnect_target_gen = 0U;
+    gen = rtc_session_gen;
+    k_mutex_unlock(&rtc_state_mu);
 
     /* Abort the session if the client never starts the stream. */
     k_work_schedule(&start_timeout_work,
                     K_SECONDS(CONFIG_CLIP_RTC_START_TIMEOUT_SEC));
 
-    LOG_DBG("session %s (tp=%d, start timeout %us)", rtc_session_id,
-            transport_type, CONFIG_CLIP_RTC_START_TIMEOUT_SEC);
+    LOG_DBG("session %s (tp=%d, start timeout %us, gen=%u)", rtc_session_id,
+            transport_type, CONFIG_CLIP_RTC_START_TIMEOUT_SEC,
+            (unsigned)gen);
     return 0;
 }
 
@@ -307,20 +406,26 @@ int rtc_stream_transport_type(void)
     return rtc_transport_type;
 }
 
+uint32_t rtc_stream_generation(void)
+{
+    uint32_t g;
+
+    k_mutex_lock(&rtc_state_mu, K_FOREVER);
+    g = rtc_session_gen;
+    k_mutex_unlock(&rtc_state_mu);
+    return g;
+}
+
 void rtc_stream_session_end(void)
 {
+    k_mutex_lock(&rtc_state_mu, K_FOREVER);
     if (!atomic_get(&session_active)) {
+        k_mutex_unlock(&rtc_state_mu);
         return;
     }
-
-    atomic_set(&session_active, 0);
-    atomic_set(&stream_active, 0);
-    atomic_set(&stream_paused, 0);
-    atomic_set(&start_pending, 0);
-    k_work_cancel_delayable(&start_timeout_work);
-    k_work_cancel_delayable(&param_wait_work);
-    rtc_stream_flush();
-    rtc_session_id[0] = '\0';
+    rtc_end_locked();
+    timeout_target_gen = 0U;
+    k_mutex_unlock(&rtc_state_mu);
 
     LOG_DBG("session ended: pushed=%u sent=%u drop_q=%u drop_tx=%u",
             frames_pushed, frames_consumed, frames_dropped_queue,
@@ -384,7 +489,7 @@ void rtc_stream_stop(uint8_t reason)
 {
     bool was_pending = atomic_get(&start_pending) != 0;
     bool use_ble_params = (rtc_transport_type == TRANSPORT_TYPE_BLE) &&
-                          !wifi_ap_is_running();
+                          !wifi_is_operational();
 
     atomic_set(&start_pending, 0);
     k_work_cancel_delayable(&param_wait_work);
@@ -403,7 +508,7 @@ void rtc_stream_stop(uint8_t reason)
     rtc_stream_flush();
 
     if (rtc_transport_type == TRANSPORT_TYPE_UDP) {
-        if (wifi_ap_is_running() && transport_udp_is_active()) {
+        if (wifi_is_operational() && transport_udp_is_active()) {
             (void)transport_udp_send_stream_end(reason);
         }
     } else if (ble_is_connected() && ble_is_file_data_notify_enabled()) {
@@ -438,14 +543,32 @@ bool rtc_stream_is_paused(void)
 
 void rtc_stream_ble_disconnected(void)
 {
-    if (atomic_get(&session_active) && rtc_transport_type == TRANSPORT_TYPE_BLE) {
+    bool submit = false;
+
+    k_mutex_lock(&rtc_state_mu, K_FOREVER);
+    if (atomic_get(&session_active) &&
+        rtc_transport_type == TRANSPORT_TYPE_BLE) {
+        disconnect_target_gen = rtc_session_gen;
+        submit = true;
+    }
+    k_mutex_unlock(&rtc_state_mu);
+    if (submit) {
         k_work_submit(&disconnect_work);
     }
 }
 
 void rtc_stream_wifi_disconnected(void)
 {
-    if (atomic_get(&session_active) && rtc_transport_type == TRANSPORT_TYPE_UDP) {
+    bool submit = false;
+
+    k_mutex_lock(&rtc_state_mu, K_FOREVER);
+    if (atomic_get(&session_active) &&
+        rtc_transport_type == TRANSPORT_TYPE_UDP) {
+        disconnect_target_gen = rtc_session_gen;
+        submit = true;
+    }
+    k_mutex_unlock(&rtc_state_mu);
+    if (submit) {
         k_work_submit(&disconnect_work);
     }
 }
